@@ -1,0 +1,19 @@
+[package]
+name = "forza-vinyl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Geometrize images into Forza vinyl groups (ForzaLiveryStudio .3so + shapes.json)"
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true

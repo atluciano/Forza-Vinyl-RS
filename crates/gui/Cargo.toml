@@ -1,0 +1,19 @@
+[package]
+name = "forza-vinyl-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Forza Vinyl RS — desktop app to geometrize images into Forza vinyl groups"
+
+[[bin]]
+name = "forza-vinyl-gui"
+path = "src/main.rs"
+
+[dependencies]
+forza-vinyl-core.workspace = true
+eframe = "0.38.1"
+rfd = "0.18"
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
