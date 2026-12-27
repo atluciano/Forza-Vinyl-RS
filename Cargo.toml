@@ -20,6 +20,7 @@ rand_chacha = "0.3"
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+time = { version = "0.3", features = ["local-offset"] }
 
 [profile.release]
 opt-level = 3

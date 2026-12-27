@@ -9,6 +9,17 @@
 //! wx = -HALF_CANVAS + (x + 0.5) * px_size
 //! wy =  HALF_CANVAS - (y + 0.5) * px_size
 //! ```
+//!
+//! Besides the target colour, each working pixel stores a **weight** used by
+//! the optimizer:
+//! * paintable pixels (alpha >= cutoff, or every pixel in solid mode) get an
+//!   importance `1 + edge_emphasis * edge` (Sobel edges of the target, slightly
+//!   dilated) so shapes are spent on contours and line art instead of
+//!   "mosaicking" flat areas;
+//! * transparent pixels get a per-pixel spill cost
+//!   `DEFAULT_SPILL_COST * (1 - alpha)^3`, so shapes can still refine the
+//!   silhouette where the anti-aliased alpha is high without spilling into
+//!   truly transparent regions.
 
 use image::imageops::{self, FilterType};
 use image::{Rgba, RgbaImage};
@@ -18,6 +29,12 @@ use crate::model::{BackgroundMode, CANVAS_WORLD, HALF_CANVAS};
 /// Alpha cutoff used in transparent mode. Pixels with alpha >= cutoff are
 /// paintable; pixels below stay transparent and shapes try to avoid them.
 pub const ALPHA_CUTOFF: u8 = 128;
+
+/// Default contour emphasis: weight of an edge pixel = 1 + 2.5 = 3.5x.
+pub const DEFAULT_EDGE_EMPHASIS: f32 = 2.5;
+
+/// Energy charged for painting a fully transparent pixel (transparent mode).
+pub const DEFAULT_SPILL_COST: f32 = 3.0 * 255.0 * 255.0 * 3.0;
 
 /// Resizes `src` to fit inside an `out_size x out_size` square (keeping the
 /// aspect ratio) and centres it on a transparent canvas.
@@ -69,21 +86,28 @@ pub struct TargetCanvas {
     /// World units covered by one working pixel.
     pub px_size: f32,
     pub background: BackgroundMode,
-    /// Target RGB (straight, 0..255 as f32) for paintable pixels.
+    /// Target RGB (0..255 as f32) for paintable pixels.
     pub target_rgb: Vec<[f32; 3]>,
-    /// Squared norm of `target_rgb` (precomputed for the optimizer).
+    /// Squared norm of `target_rgb` (unweighted, used for plain RMSE on state init).
     pub target_t2: Vec<f32>,
     /// Paintable pixels (true) vs. pixels that must stay transparent.
     pub opaque: Vec<bool>,
+    /// Per-pixel optimizer weight: importance (paintable) or spill cost (transparent).
+    pub weight: Vec<f32>,
     /// Number of paintable pixels.
     pub opaque_count: u32,
     /// Original source dimensions (for display).
     pub source_size: (u32, u32),
+    /// Edge emphasis used to build `weight` (kept for diagnostics/tests).
+    pub edge_emphasis: f32,
 }
 
 impl TargetCanvas {
     /// Builds the working target from a source RGBA image.
-    pub fn from_source(src: &RgbaImage, work_res: u32, background: BackgroundMode) -> Self {
+    ///
+    /// `edge_emphasis` (0 disables) controls how much target contours/line art
+    /// outweigh flat areas in the weighted error.
+    pub fn from_source(src: &RgbaImage, work_res: u32, background: BackgroundMode, edge_emphasis: f32) -> Self {
         let width = work_res.max(16);
         let height = width;
         let fitted = fit_rgba_to_square(src, width, FilterType::CatmullRom);
@@ -92,6 +116,7 @@ impl TargetCanvas {
         let mut target_rgb = vec![[0.0f32; 3]; n];
         let mut target_t2 = vec![0.0f32; n];
         let mut opaque = vec![false; n];
+        let mut alpha_f = vec![0.0f32; n];
         let mut opaque_count = 0u32;
 
         for (i, px) in fitted.pixels().enumerate() {
@@ -108,9 +133,11 @@ impl TargetCanvas {
                     target_rgb[i] = rgb;
                     target_t2[i] = rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2];
                     opaque[i] = true;
+                    alpha_f[i] = 1.0;
                     opaque_count += 1;
                 }
                 BackgroundMode::Transparent => {
+                    alpha_f[i] = a as f32 / 255.0;
                     if a >= ALPHA_CUTOFF {
                         let rgb = [r as f32, g as f32, b as f32];
                         target_rgb[i] = rgb;
@@ -122,6 +149,78 @@ impl TargetCanvas {
             }
         }
 
+        // Sobel edge strength on the luminance of paintable pixels.
+        let mut lum = vec![0.0f32; n];
+        for i in 0..n {
+            if opaque[i] {
+                let c = target_rgb[i];
+                lum[i] = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            }
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let mut edge = vec![0.0f32; n];
+        if w >= 3 && h >= 3 {
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let i = y * w + x;
+                    if !opaque[i] {
+                        continue;
+                    }
+                    let tl = lum[(y - 1) * w + x - 1];
+                    let t = lum[(y - 1) * w + x];
+                    let tr = lum[(y - 1) * w + x + 1];
+                    let l = lum[y * w + x - 1];
+                    let r = lum[y * w + x + 1];
+                    let bl = lum[(y + 1) * w + x - 1];
+                    let b = lum[(y + 1) * w + x];
+                    let br = lum[(y + 1) * w + x + 1];
+                    let gx = -tl + tr - 2.0 * l + 2.0 * r - bl + br;
+                    let gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
+                    // Average gradient magnitude per neighbour difference.
+                    let mag = (gx * gx + gy * gy).sqrt() * 0.25;
+                    // ~90 luma units of gradient saturate the weight.
+                    edge[i] = (mag / 90.0).clamp(0.0, 1.0);
+                }
+            }
+        }
+        // Dilate edges by one pixel so shapes can sit just next to a contour.
+        let mut edge_d = edge.clone();
+        if w >= 3 && h >= 3 {
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let i = y * w + x;
+                    if !opaque[i] {
+                        continue;
+                    }
+                    let mut m = edge[i];
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let j = ((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize);
+                            if edge[j] > m {
+                                m = edge[j];
+                            }
+                        }
+                    }
+                    edge_d[i] = m;
+                }
+            }
+        }
+
+        let gain = edge_emphasis.max(0.0);
+        let mut weight = vec![0.0f32; n];
+        for i in 0..n {
+            if opaque[i] {
+                weight[i] = 1.0 + gain * edge_d[i];
+            } else {
+                // Spill cost shrinks near the anti-aliased silhouette so shapes
+                // can refine the boundary; fully transparent stays expensive.
+                let a = alpha_f[i].clamp(0.0, 1.0);
+                let k = 1.0 - a;
+                weight[i] = DEFAULT_SPILL_COST * k * k * k;
+            }
+        }
+
         Self {
             width,
             height,
@@ -130,8 +229,10 @@ impl TargetCanvas {
             target_rgb,
             target_t2,
             opaque,
+            weight,
             opaque_count,
             source_size: (src.width(), src.height()),
+            edge_emphasis: edge_emphasis.max(0.0),
         }
     }
 
@@ -207,7 +308,7 @@ mod tests {
 
     #[test]
     fn transparent_mode_marks_opaque_pixels() {
-        let t = TargetCanvas::from_source(&image_with_alpha(), 64, BackgroundMode::Transparent);
+        let t = TargetCanvas::from_source(&image_with_alpha(), 64, BackgroundMode::Transparent, 2.5);
         assert_eq!(t.width, 64);
         assert!(t.opaque_count > 0);
         assert!(t.opaque_count < 64 * 64);
@@ -221,12 +322,16 @@ mod tests {
         assert!(t.target_rgb[idx][1] < 5.0);
         let idx2 = t.index(40, 32);
         assert!(!t.opaque[idx2]);
+        // Fully transparent pixels are very expensive to paint.
+        assert!((t.weight[idx2] - DEFAULT_SPILL_COST).abs() < 1.0);
+        // Paintable pixels have importance >= 1.
+        assert!(t.weight[idx] >= 1.0);
     }
 
     #[test]
     fn solid_mode_paints_everything() {
         let bg = [10, 20, 30];
-        let t = TargetCanvas::from_source(&image_with_alpha(), 32, BackgroundMode::Solid(bg));
+        let t = TargetCanvas::from_source(&image_with_alpha(), 32, BackgroundMode::Solid(bg), 2.5);
         assert_eq!(t.opaque_count, 32 * 32);
         let idx = t.index(31, 0); // transparent margin -> background colour
         assert!((t.target_rgb[idx][0] - 10.0).abs() < 1e-3);
@@ -242,5 +347,26 @@ mod tests {
         // Top row must be transparent margin, middle must be opaque.
         assert_eq!(fitted.get_pixel(32, 2)[3], 0);
         assert_eq!(fitted.get_pixel(32, 32)[3], 255);
+    }
+
+    #[test]
+    fn edges_receive_more_weight_than_flat_areas() {
+        // Dark square on light background: interior vs border pixels.
+        let mut img = RgbaImage::from_pixel(64, 64, Rgba([240, 240, 240, 255]));
+        for y in 16..48 {
+            for x in 16..48 {
+                img.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        let t = TargetCanvas::from_source(&img, 96, BackgroundMode::Solid([0, 0, 0]), 3.0);
+        // Flat background pixel far from the square.
+        let flat = t.index(8, 8);
+        assert!((t.weight[flat] - 1.0).abs() < 1e-4, "flat weight {}", t.weight[flat]);
+        // Pixel on the square border (left edge, image x=16 -> working x=24) should be boosted.
+        let border = t.index(24, 48);
+        assert!(t.weight[border] > 2.0, "border weight {}", t.weight[border]);
+        // Zero edge emphasis disables the boost.
+        let t0 = TargetCanvas::from_source(&img, 96, BackgroundMode::Solid([0, 0, 0]), 0.0);
+        assert!((t0.weight[border] - 1.0).abs() < 1e-4);
     }
 }

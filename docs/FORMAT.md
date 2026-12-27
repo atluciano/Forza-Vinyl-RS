@@ -114,12 +114,35 @@ Documento auxiliar para ferramentas/inspeção:
 - `target.png`: imagem original ajustada ao canvas quadrado (mantendo proporção), com alpha preservado no modo transparente ou composta na cor sólida escolhida.
 - `.3so.json`: cópia descompactada do JSON do `.3so` (debug).
 
-## Modelo de erro do otimizador
+## Modelo de erro do otimizador (ponderado)
 
-- Canvas de trabalho `W × W` (160 / 256 / 352 conforme o preset), `px_size = 256 / W`.
-- Cada pixel tem cor-alvo `T`, erro atual `err[i]`.
-- Para uma forma candidata com máscara `M`:
-  - cor ótima `c = média(T[i], i ∈ M ∩ opacos)`;
-  - ganho = `Σ err[i]` (em `M ∩ opacos`) − `(Σ||T||² − n·||c||²)` − `spill × spill_cost`;
-  - `spill` = pixels transparentes ainda não pintados dentro de `M`; `spill_cost = 3 × 255² × 3`.
-- A forma escolhida é aplicada (define `err[i] = ||T[i] − c||²` nos pixels opacos; marca pintado nos transparentes) e o RMSE exibido é `sqrt(energia / (3 × nº de pixels opacos))`.
+- Canvas de trabalho `W × W` (192 / 384 / 512 conforme o preset), `px_size = 256 / W`.
+- Cada pixel tem cor-alvo `T`, peso `w` e erro ponderado atual `err[i]`:
+  - pixel pintável: `w[i] = 1 + edge_emphasis × edge[i]`, onde `edge[i]` é a magnitude de Sobel da luminância normalizada (0–1, saturada em ~90 unidades de luma, dilatada 1 px);
+  - pixel transparente (fundo transparente): `w[i] = spill_cost × (1 − alpha)³`, com `spill_cost = 3 × 255² × 3`.
+- Para uma forma candidata com máscara `M` sobre os pixels pintáveis `P` e os transparentes ainda não pintados `S`:
+  - cor ótima `c = Σ w·T / Σ w` (em `P`);
+  - `after = Σ w·||T||² − ||Σ w·T||² / Σ w`;
+  - ganho = `Σ err[i]` (em `P`) − `after` − `Σ w[i]` (em `S`).
+- `err[i]` (pintável) = `w[i]·||T[i] − canvas[i]||²`; ao pintar um pixel transparente, `err[i] = w[i]`.
+- RMSE exibido = `sqrt(Σ ||T − canvas||² / (3 × nº de pixels pintáveis))` (não ponderado, só nos pintáveis).
+- O lote aleatório de cada camada é pontuado pela GPU (mesmas fórmulas em `f32`, buffers `targets`, `states`, `errors`, `weights`); refinamento local e resgate usam a versão CPU em `f64`.
+- Se nenhum candidato do lote principal melhora, o **resgate** tenta lotes de candidatos cada vez menores (`r_cap` 22 → 1,8 unidades de mundo) nos pixels de maior erro e, por fim, micro-formas determinísticas; só para quando nada melhora de fato.
+
+## Arquivos nativos (`C_group`, `header`, miniatura)
+
+Usados na exportação direta; detalhes em [`DIRECT_EXPORT.md`](DIRECT_EXPORT.md).
+
+- `C_group`: `[u32 comp_len][u32 uncomp_len][zlib]`; payload geração 3 (`gyvl` v1, marcador 0x03 + 0,0,1,0; cabeçalho raiz `0x20 count blocks 00 00 bitmap`; primeira forma “bare” `02 + payload` (31 bytes), demais `00 02 + payload` (32 bytes); fechamento `00 01`). Formas relativas ao centro do bounding box da arte.
+- `header`: FH4 v4 / FH5 v6 / FH6 v7; strings UTF-16LE; `fieldBlock[12] = 2` (grupo) e, nos headers nativos (Steam) e WGS, SYSTEMTIME de criação em `fieldBlock[0..12]`; creatorTag/creatorName do perfil local (Steam) ou do perfil WGS; marcador `01 02`; padding 3 (v4/v6) ou 7 (v7); `typeValue` = nº de formas; GUID 16 bytes; trailing `00 00 + count + 16 zeros` (FH4/FH5 nativo), vazio (FH5 WGS e FH6 v7).
+- Miniaturas: `thumb.png` 256×256 (FH4/FH5) ou `thumb.webp` 256×256 (FH6).
+
+## Exportação direta (resumo)
+
+| Alvo | Onde grava | Formato |
+| --- | --- | --- |
+| FH4 Steam | `Steam/userdata/<acc>/1293830/remote/<xuid>/` | `<LayerGroup>.C_group`, `.header`, `.thumb.png` |
+| FH5 Steam | `Steam/userdata/<acc>/1551360/remote/<xuid>/` | `<LayerGroup>.C_group`, `.header`, `.thumb.png` |
+| FH6 Steam | `Steam/userdata/<acc>/2483190/remote/<xuid>/` | `<LayerGroup>.C_group`, `.header`, `.thumb.webp` |
+| FH6 Xbox (PGS) | `.../GameSave/pgs/u_*_16D460/current/ContainersRoot/<LayerGroup>/` | `C_group`, `header`, `thumb.webp` |
+| FH4/FH5 Xbox (WGS) | perfil `containers.index` + pasta `<GUID>/` | blobs `C_group`, `header`, `thumb.png` + `container.1` |

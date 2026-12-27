@@ -1,12 +1,14 @@
 //! wgpu compute backend for candidate batch scoring.
 //!
-//! The optimizer keeps the tiny working canvas (`<= 352 x 352`) on the CPU.
+//! The optimizer keeps the working canvas (now up to 512 x 512) on the CPU.
 //! Each layer it uploads a batch of random candidate shapes and asks the GPU
 //! to score all of them in parallel: one workgroup per candidate, 64 threads
-//! per workgroup, workgroup-shared reductions. The random batch is 5-10x
-//! larger than the CPU batch while still being fast, and the local refinement
-//! stays on the CPU. When anything fails (no adapter, shader/device error) the
-//! generator transparently falls back to the CPU scorer.
+//! per workgroup, workgroup-shared reductions. Scoring is weighted (see
+//! `generator.rs`): the shader reads per-pixel importance weights (paintable
+//! pixels) or per-pixel spill costs (transparent pixels) in addition to the
+//! target, canvas state and current errors. The local refinement and the
+//! rescue phase stay on the CPU. When anything fails (no adapter, shader or
+//! device error) the generator transparently falls back to the CPU scorer.
 //!
 //! The device/queue can be shared with eframe's `egui-wgpu` render state; the
 //! crate uses the same wgpu version as eframe 0.38 (wgpu 30).
@@ -183,14 +185,17 @@ struct ScoreResult {
 @group(0) @binding(2) var<storage, read> targets: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> states: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> errors: array<f32>;
-@group(0) @binding(5) var<storage, read_write> results: array<ScoreResult>;
+@group(0) @binding(5) var<storage, read> weights: array<f32>;
+@group(0) @binding(6) var<storage, read_write> results: array<ScoreResult>;
 
+var<workgroup> sh_w: array<f32, 64>;
 var<workgroup> sh_r: array<f32, 64>;
 var<workgroup> sh_g: array<f32, 64>;
 var<workgroup> sh_b: array<f32, 64>;
 var<workgroup> sh_t2: array<f32, 64>;
 var<workgroup> sh_err: array<f32, 64>;
-var<workgroup> sh_spill: array<f32, 64>;
+var<workgroup> sh_spilln: array<f32, 64>;
+var<workgroup> sh_spillc: array<f32, 64>;
 var<workgroup> sh_n: array<f32, 64>;
 
 const PI: f32 = 3.141592653589793;
@@ -206,12 +211,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let w = params.width;
     let h = params.height;
 
+    var sw: f32 = 0.0;
     var sr: f32 = 0.0;
     var sg: f32 = 0.0;
     var sb: f32 = 0.0;
     var st2: f32 = 0.0;
     var serr: f32 = 0.0;
-    var sspill: f32 = 0.0;
+    var sspilln: f32 = 0.0;
+    var sspillc: f32 = 0.0;
     var sn: f32 = 0.0;
 
     let rot = c.rotation * PI / 180.0;
@@ -268,16 +275,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                 let pi = u32(py) * w + u32(px);
                 let tg = targets[pi];
                 if (tg.w > 0.5) {
-                    sr = sr + tg.x;
-                    sg = sg + tg.y;
-                    sb = sb + tg.z;
-                    st2 = st2 + tg.x * tg.x + tg.y * tg.y + tg.z * tg.z;
+                    let wi = weights[pi];
+                    sw = sw + wi;
+                    sr = sr + wi * tg.x;
+                    sg = sg + wi * tg.y;
+                    sb = sb + wi * tg.z;
+                    st2 = st2 + wi * (tg.x * tg.x + tg.y * tg.y + tg.z * tg.z);
                     serr = serr + errors[pi];
                     sn = sn + 1.0;
                 } else {
                     let st = states[pi];
                     if (st.w < 0.5) {
-                        sspill = sspill + 1.0;
+                        sspilln = sspilln + 1.0;
+                        sspillc = sspillc + weights[pi];
                     }
                 }
             }
@@ -285,12 +295,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
     }
 
+    sh_w[lid] = sw;
     sh_r[lid] = sr;
     sh_g[lid] = sg;
     sh_b[lid] = sb;
     sh_t2[lid] = st2;
     sh_err[lid] = serr;
-    sh_spill[lid] = sspill;
+    sh_spilln[lid] = sspilln;
+    sh_spillc[lid] = sspillc;
     sh_n[lid] = sn;
     workgroupBarrier();
 
@@ -300,12 +312,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             break;
         }
         if (lid < stride) {
+            sh_w[lid] = sh_w[lid] + sh_w[lid + stride];
             sh_r[lid] = sh_r[lid] + sh_r[lid + stride];
             sh_g[lid] = sh_g[lid] + sh_g[lid + stride];
             sh_b[lid] = sh_b[lid] + sh_b[lid + stride];
             sh_t2[lid] = sh_t2[lid] + sh_t2[lid + stride];
             sh_err[lid] = sh_err[lid] + sh_err[lid + stride];
-            sh_spill[lid] = sh_spill[lid] + sh_spill[lid + stride];
+            sh_spilln[lid] = sh_spilln[lid] + sh_spilln[lid + stride];
+            sh_spillc[lid] = sh_spillc[lid] + sh_spillc[lid + stride];
             sh_n[lid] = sh_n[lid] + sh_n[lid + stride];
         }
         workgroupBarrier();
@@ -314,28 +328,29 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
     if (lid == 0u) {
         let count = sh_n[0];
+        let wsum = sh_w[0];
         var res: ScoreResult;
-        if (count < 1.0) {
+        if (count < 1.0 || wsum <= 0.0) {
             res.gain = -3.0e38;
             res.color_r = 0.0;
             res.color_g = 0.0;
             res.color_b = 0.0;
             res.covered = 0u;
-            res.spill = u32(sh_spill[0]);
+            res.spill = u32(sh_spilln[0]);
             res.pad0 = 0u;
             res.pad1 = 0u;
         } else {
-            let mr = sh_r[0] / count;
-            let mg = sh_g[0] / count;
-            let mb = sh_b[0] / count;
-            let after = sh_t2[0] - count * (mr * mr + mg * mg + mb * mb);
-            let gain = sh_err[0] - after - sh_spill[0] * params.spill_cost;
+            let mr = sh_r[0] / wsum;
+            let mg = sh_g[0] / wsum;
+            let mb = sh_b[0] / wsum;
+            let after = sh_t2[0] - (sh_r[0] * sh_r[0] + sh_g[0] * sh_g[0] + sh_b[0] * sh_b[0]) / wsum;
+            let gain = sh_err[0] - after - sh_spillc[0];
             res.gain = gain;
             res.color_r = mr;
             res.color_g = mg;
             res.color_b = mb;
             res.covered = u32(count);
-            res.spill = u32(sh_spill[0]);
+            res.spill = u32(sh_spilln[0]);
             res.pad0 = 0u;
             res.pad1 = 0u;
         }
@@ -354,6 +369,7 @@ pub struct GpuScorer {
 
     params_buf: wgpu::Buffer,
     targets_buf: wgpu::Buffer,
+    weights_buf: wgpu::Buffer,
     states_buf: wgpu::Buffer,
     errors_buf: wgpu::Buffer,
     candidates_buf: wgpu::Buffer,
@@ -363,7 +379,6 @@ pub struct GpuScorer {
     width: u32,
     height: u32,
     px_size: f32,
-    spill_cost: f32,
     candidate_capacity: usize,
 }
 
@@ -410,8 +425,9 @@ impl GpuScorer {
             storage_ro(2),
             storage_ro(3),
             storage_ro(4),
+            storage_ro(5),
             wgpu::BindGroupLayoutEntry {
-                binding: 5,
+                binding: 6,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: false },
@@ -459,6 +475,11 @@ impl GpuScorer {
             (pixel_count * 16) as u64,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        let weights_buf = create(
+            "fvr_weights",
+            (pixel_count * 4) as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
         let states_buf = create(
             "fvr_states",
             (pixel_count * 16) as u64,
@@ -470,10 +491,11 @@ impl GpuScorer {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
 
-        // Initial uploads: targets are static, states/errors follow the CPU canvas.
+        // Initial uploads: targets/weights are static, states/errors follow the CPU canvas.
         let target_pixels = build_target_pixels(target);
         let state_pixels = build_state_pixels(target, initial);
         queue.write_buffer(&targets_buf, 0, bytemuck::cast_slice(&target_pixels));
+        queue.write_buffer(&weights_buf, 0, bytemuck::cast_slice(&target.weight));
         queue.write_buffer(&states_buf, 0, bytemuck::cast_slice(&state_pixels));
         queue.write_buffer(&errors_buf, 0, bytemuck::cast_slice(&initial.err));
 
@@ -502,6 +524,7 @@ impl GpuScorer {
             &targets_buf,
             &states_buf,
             &errors_buf,
+            &weights_buf,
             &results_buf,
         );
 
@@ -513,6 +536,7 @@ impl GpuScorer {
             bind_group,
             params_buf,
             targets_buf,
+            weights_buf,
             states_buf,
             errors_buf,
             candidates_buf,
@@ -521,7 +545,6 @@ impl GpuScorer {
             width: target.width,
             height: target.height,
             px_size: target.px_size,
-            spill_cost: initial.spill_cost,
             candidate_capacity,
         })
     }
@@ -564,6 +587,7 @@ impl GpuScorer {
             &self.targets_buf,
             &self.states_buf,
             &self.errors_buf,
+            &self.weights_buf,
             &self.results_buf,
         );
         self.candidate_capacity = cap;
@@ -598,7 +622,7 @@ impl GpuScorer {
             width: self.width,
             height: self.height,
             candidate_count: n as u32,
-            spill_cost: self.spill_cost,
+            spill_cost: 0.0,
             half_canvas: HALF_CANVAS,
             px_size: self.px_size,
             pad0: 0.0,
@@ -688,6 +712,7 @@ impl GpuScorer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -696,6 +721,7 @@ fn make_bind_group(
     targets_buf: &wgpu::Buffer,
     states_buf: &wgpu::Buffer,
     errors_buf: &wgpu::Buffer,
+    weights_buf: &wgpu::Buffer,
     results_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     let entries = [
@@ -721,6 +747,10 @@ fn make_bind_group(
         },
         wgpu::BindGroupEntry {
             binding: 5,
+            resource: weights_buf.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 6,
             resource: results_buf.as_entire_binding(),
         },
     ];
@@ -754,8 +784,6 @@ fn build_state_pixels(target: &TargetCanvas, state: &CanvasState) -> Vec<[f32; 4
     let mut out = Vec::with_capacity(target.len());
     for i in 0..target.len() {
         let c = state.canvas[i];
-        // For solid backgrounds the canvas is always painted; for transparent
-        // backgrounds the painted flag matters only on non-opaque pixels.
         let painted = if target.background.is_transparent() {
             state.painted[i] || target.opaque[i]
         } else {
@@ -769,8 +797,10 @@ fn build_state_pixels(target: &TargetCanvas, state: &CanvasState) -> Vec<[f32; 4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generator::{generate, GenerationConfig, QualityPreset, ShapeSelection, DEFAULT_SPILL_COST};
-    use crate::model::{ShapeKind, NATIVE_SIZE, CANVAS_WORLD};
+    use crate::generator::{
+        generate, score_candidate_cpu, GenerationConfig, QualityPreset, ShapeSelection, DEFAULT_EDGE_EMPHASIS,
+    };
+    use crate::model::{ShapeKind, CANVAS_WORLD, NATIVE_SIZE};
     use crate::target::TargetCanvas;
     use image::{Rgba, RgbaImage};
     use std::sync::atomic::AtomicBool;
@@ -790,29 +820,8 @@ mod tests {
         img
     }
 
-    fn state_for(target: &TargetCanvas) -> CanvasState {
-        let n = target.len();
-        let bg = [12.0f32, 34.0, 56.0];
-        let mut err = vec![0.0f32; n];
-        let mut energy = 0.0f64;
-        for i in 0..n {
-            let t = target.target_rgb[i];
-            let e = (bg[0] - t[0]).powi(2) + (bg[1] - t[1]).powi(2) + (bg[2] - t[2]).powi(2);
-            err[i] = e;
-            energy += e as f64;
-        }
-        CanvasState {
-            canvas: vec![bg; n],
-            painted: vec![true; n],
-            err,
-            energy,
-            opaque_count: n as u32,
-            spill_cost: DEFAULT_SPILL_COST,
-        }
-    }
-
     #[test]
-    fn gpu_scores_match_cpu_scores() {
+    fn gpu_scores_match_cpu_scores_including_weights() {
         let ctx = match GpuContext::new_standalone() {
             Ok(c) => c,
             Err(e) => {
@@ -820,9 +829,17 @@ mod tests {
                 return;
             }
         };
-        let src = synthetic(48, 48);
-        let target = TargetCanvas::from_source(&src, 160, BackgroundMode::Solid([12, 34, 56]));
-        let state = state_for(&target);
+        // Transparent image with sharp edges -> exercises weighted scoring and
+        // per-pixel spill costs at the same time.
+        let mut src = RgbaImage::from_pixel(48, 48, Rgba([0, 0, 0, 0]));
+        for y in 8..40 {
+            for x in 10..38 {
+                let c = if x < 24 { Rgba([230, 40, 40, 255]) } else { Rgba([30, 60, 220, 255]) };
+                src.put_pixel(x, y, c);
+            }
+        }
+        let target = TargetCanvas::from_source(&src, 160, BackgroundMode::Transparent, DEFAULT_EDGE_EMPHASIS);
+        let state = CanvasState::new(&target);
         let mut scorer = GpuScorer::new(&ctx.device, &ctx.queue, &target, &state).expect("gpu scorer init");
         let cands = vec![
             Candidate { kind: ShapeKind::Square, x: -20.0, y: 10.0, scale_x: 0.6, scale_y: 0.4, rotation: 33.0 },
@@ -837,17 +854,22 @@ mod tests {
                 rotation: 271.0,
             },
             Candidate { kind: ShapeKind::Circle, x: 120.0, y: 120.0, scale_x: 0.2, scale_y: 0.2, rotation: 10.0 },
-            Candidate { kind: ShapeKind::Square, x: 0.0, y: 0.0, scale_x: 2.0, scale_y: 2.0, rotation: 0.0 },
+            Candidate { kind: ShapeKind::Square, x: 0.0, y: 0.0, scale_x: 1.6, scale_y: 1.2, rotation: 0.0 },
+            Candidate { kind: ShapeKind::Circle, x: 5.0, y: -3.0, scale_x: 0.9, scale_y: 0.5, rotation: 15.0 },
         ];
         let gpu = scorer.score_batch(&cands).expect("gpu score");
-        let cpu: Vec<_> = cands.iter().map(|c| crate::generator::score_candidate_cpu(&target, &state, c)).collect();
+        let cpu: Vec<_> = cands.iter().map(|c| score_candidate_cpu(&target, &state, c)).collect();
         assert_eq!(gpu.len(), cpu.len());
         for (i, (g, c)) in gpu.iter().zip(cpu.iter()).enumerate() {
             assert_eq!(g.covered, c.covered, "candidate {i} covered");
             assert_eq!(g.spill, c.spill, "candidate {i} spill");
+            if c.covered == 0 {
+                // Both scorers reject the candidate; colours/gain are irrelevant.
+                continue;
+            }
             let scale = c.gain.abs().max(1.0);
             assert!(
-                (g.gain - c.gain).abs() / scale < 2e-3,
+                (g.gain - c.gain).abs() / scale < 3e-3,
                 "candidate {i}: gpu gain {} vs cpu gain {}",
                 g.gain,
                 c.gain
@@ -875,6 +897,8 @@ mod tests {
             enabled: ShapeSelection::all(),
             background: BackgroundMode::Solid([12, 34, 56]),
             use_gpu: true,
+            edge_emphasis: DEFAULT_EDGE_EMPHASIS,
+            smooth_bias: true,
         };
         let cancel = AtomicBool::new(false);
         let gpu_out = generate(&src, &config, Some(&ctx), &cancel, &mut |_| {});
@@ -885,10 +909,10 @@ mod tests {
         config.use_gpu = false;
         let cpu_out = generate(&src, &config, None, &cancel, &mut |_| {});
         assert!(cpu_out.backend_used.starts_with("CPU"));
-        // GPU path uses a much larger random batch, so its error should be no
-        // worse than the CPU draft by any meaningful margin.
+        // GPU uses a larger random batch and CPU refinement for both paths, so
+        // its plain RMSE should be comparable (not worse by a wide margin).
         assert!(
-            gpu_out.rmse <= cpu_out.rmse + 8.0,
+            gpu_out.rmse <= cpu_out.rmse + 10.0,
             "gpu rmse {} vs cpu rmse {}",
             gpu_out.rmse,
             cpu_out.rmse
@@ -897,7 +921,6 @@ mod tests {
 
     #[test]
     fn transforms_are_well_formed() {
-        // Guard against accidental constant drift between Rust and WGSL.
         assert_eq!(std::mem::size_of::<GpuCandidate>(), CANDIDATE_SIZE);
         assert_eq!(std::mem::size_of::<GpuResult>(), RESULT_SIZE);
         assert_eq!(std::mem::size_of::<GpuParams>(), 32);

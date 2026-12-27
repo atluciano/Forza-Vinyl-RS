@@ -1,8 +1,8 @@
 # Forza Vinyl RS
 
-Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em um **grupo de vinis do Forza**, geometrizado com formas nativas do jogo (Square, Circle, Triangle, Right triangle) e exportado no formato **`.3so` do [ForzaLiveryStudio](https://github.com/Arstz/ForzaLiveryStudio)** — sem injetar nada na memória do jogo.
+Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em um **grupo de vinis do Forza**, geometrizado com formas nativas do jogo (Square, Circle, Triangle, Right triangle) e **exportado direto para o save local** (FH4/FH5/FH6, Steam ou Xbox app) ou no formato **`.3so` do [ForzaLiveryStudio](https://github.com/Arstz/ForzaLiveryStudio)** — sem injetar nada na memória do jogo.
 
-> Inspirado no [forza-painter](https://github.com/forza-painter/forza-painter) (MIT) na parte de geometrização, mas usando o método offline do ForzaLiveryStudio (FLS): o programa gera um projeto `.3so`; o FLS codifica e exporta o container para o save (PGS no FH6, WGS no FH5/FH4). Nenhum processo do jogo é aberto, lido ou modificado.
+> Inspirado no [forza-painter](https://github.com/forza-painter/forza-painter) (MIT) na parte de geometrização, mas usando o método offline do ForzaLiveryStudio (FLS): o app gera os blobs nativos (`C_group`, `header`, miniatura) e grava um container novo no save com backup automático; o `.3so` + FLS continua disponível como alternativa. Nenhum processo do jogo é aberto, lido ou modificado.
 
 ![status](https://img.shields.io/badge/status-MVP%20funcional-orange) ![licença](https://img.shields.io/badge/licen%C3%A7a-AGPL--3.0-blue)
 
@@ -14,8 +14,13 @@ Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em u
 
 - **Interface gráfica** (`forza-vinyl-gui`, eframe/egui 0.38) em pt-BR, tema escuro.
 - **Importar imagem** por diálogo, arrastando e soltando na janela ou passando o caminho na linha de comando.
-- **Geometrização** com as 4 primitivas nativas (ids 101-104), orçamento de até 3.000 formas, seed reproduzível e 3 presets (Rascunho, Equilibrado, Alta qualidade).
-- **GPU via wgpu** (Vulkan/DX12): o lote de candidatos aleatórios de cada camada é pontuado em paralelo por um compute shader (1 workgroup por candidato); refinamento local no CPU; fallback automático para CPU multi-thread (`rayon`).
+- **Geometrização** com as 4 primitivas nativas (ids 101-104), orçamento de até 3.000 formas, seed reproduzível e 3 presets (Rascunho 192 px, Equilibrado 384 px, Alta qualidade 512 px de canvas de trabalho).
+- **Suavidade / menos “cara de geometria”**:
+  - **peso por contornos** (Sobel + dilatação): linhas, letras e bordas valem mais que áreas lisas — controle “Ênfase em contornos” (0–5, padrão 2,5);
+  - **viés para formas suaves**: mais círculos/quadrados, menos triângulos (opcional);
+  - **spill cost por alpha**: no fundo transparente, o custo de pintar perto da silhueta cai com o alpha, permitindo refinar bordas sem vazar para o transparente;
+  - **sem parada prematura**: quando o lote aleatório não melhora, uma fase de resgate tenta candidatos cada vez menores nos pixels de maior erro e micro-formas determinísticas — letras pequenas (ex.: “ENERGY”) continuam sendo refinadas até o fim do orçamento.
+- **GPU via wgpu** (Vulkan/DX12): o lote de candidatos aleatórios de cada camada é pontuado em paralelo por um compute shader (1 workgroup por candidato); refinamento e resgate no CPU; fallback automático para CPU multi-thread (`rayon`).
 - **Preview no próprio app, em espaço vazio**: canvas quadrado, sem modelo de carro:
   - modos **Original**, **Reconstruído** e **Sobreposição** (cortina arrastável);
   - atualização **ao vivo** durante a geração;
@@ -24,12 +29,16 @@ Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em u
 - **Dois modos de fundo do grupo**:
   - `Transparente`: as formas só cobrem as áreas opacas do PNG (alpha ≥ 128); o resto fica transparente no vinil;
   - `Cor sólida`: a imagem é composta sobre a cor escolhida e o quadrado inteiro é pintado.
-- **Exportação**:
+- **Exportação direta para o jogo** (offline, sem injeção):
+  - detecção automática de **FH4, FH5 e FH6** instalados (Steam e Xbox app/MS Store) e dos respectivos saves;
+  - seletor de jogo/versão no app + botão **Exportar para o jogo** com confirmação, backup automático e bloqueio se o jogo estiver aberto;
+  - escreve o container nativo `C_group` + `header` + miniatura direto no save (veja [`docs/DIRECT_EXPORT.md`](docs/DIRECT_EXPORT.md) para o status de validação de cada alvo).
+- **Exportação alternativa**:
   - `.3so` (projeto do ForzaLiveryStudio) — formato validado abrindo no FLS 2.0.1 (mostra “Shapes loaded: N” e as camadas com nomes, cores e formas corretas — veja o screenshot em [`docs/images/fls-2.0.1-validation.png`](docs/images/fls-2.0.1-validation.png));
   - `preview.png` 1024×1024 com fundo transparente;
   - `shapes.json` com todas as camadas e metadados;
   - botão **“Abrir no ForzaLiveryStudio”** (se o executável do FLS estiver configurado).
-- **CLI** (`forza-vinyl-cli`) para geração em lote / scripts.
+- **CLI** (`forza-vinyl-cli`) para geração em lote / scripts, incluindo `--export-key fh5-steam` para gerar e exportar direto.
 
 ## Compilar
 
@@ -54,23 +63,29 @@ Binários gerados:
    - **Qualidade**: Rascunho / Equilibrado / Alta qualidade;
    - **Formas**: quantidade desejada (50–3000; 1500 é um bom começo, 3000 para máximo detalhe);
    - **Seed** (mesma seed + mesmas opções = mesmas formas) e **Primitivas**;
+   - **Ênfase em contornos** (0–5; padrão 2,5) e **Preferir formas suaves**;
    - **Usar GPU (wgpu)** (se disponível; o topo mostra o adaptador, ex.: `GPU NVIDIA GeForce RTX 3060 Ti (Vulkan)`).
 4. Clique em **Geometrizar**. O preview “Reconstruído” atualiza ao vivo; dá para cancelar e exportar o resultado parcial.
 5. Compare com **Original** / **Sobreposição** (arraste a linha central), troque o fundo do preview e use zoom/pan à vontade.
-6. Exporte o `.3so` e abra no ForzaLiveryStudio (ou use **Abrir no ForzaLiveryStudio**).
+6. No painel **Resultado e exportação**, use **Exportar direto para o jogo** (seção “Exportar direto para o jogo”: escolha o jogo detectado e confirme) ou salve o `.3so` para o ForzaLiveryStudio.
 
-### Exportar para o jogo pelo ForzaLiveryStudio
+### Exportar para o jogo
 
-O app **não escreve no save do jogo** (essa é a parte do FLS). O fluxo é:
+**Caminho principal — exportação direta (offline):**
 
-1. **Salvar `.3so`** no app (ou “Abrir no ForzaLiveryStudio”).
-2. No ForzaLiveryStudio 2.0.1+: abra o `.3so` e use **Export**.
-   - **FH6 (Xbox app / Steam)**: container **PGS** (asset folder/container), conforme o manual do FLS.
-   - **FH5 / FH4 / FM7 / FH3**: **WGS / add new container** apontando para o `containers.index` do perfil de save (o FLS faz lock, backup em `.fls-wgs-backups/` e escrita atômica).
-3. **Jogo fechado** e sincronização com a nuvem concluída antes de exportar. Faça backup da pasta de save.
-4. Abra o jogo: o grupo aparece nos seus vinis (ex.: `LayerGroup_0000_<timestamp>` no FH6).
+1. O app detecta os Forza instalados (FH4, FH5, FH6 — Steam e/ou Xbox app) e o save de cada um. Escolha o jogo no seletor **Jogo** (botão “Detectar jogos novamente” reescaneia).
+2. Feche o jogo (e, no Steam, reinicie o Steam antes de abrir o jogo depois de exportar, para o Steam Cloud enxergar os arquivos novos).
+3. Clique em **Exportar para o jogo** e confirme. O app:
+   - recusa se algum `ForzaHorizon4/5/6.exe` estiver rodando;
+   - copia todos os arquivos atuais do save para `%LOCALAPPDATA%\forza-vinyl-rs\backups\...`;
+   - grava um container **novo** (`LayerGroup_0000_<timestamp>`) — nunca sobrescreve um vinil existente.
+4. Abra o jogo e procure o grupo pelo nome do projeto nos seus grupos de vinil.
 
-Isso evita totalmente scan/injeção de memória e automação do jogo rodando — o que reduz muito o risco em relação a ferramentas como forza-painter. Ainda assim **não é risco zero**: é uma ferramenta não oficial que mexe em save/arquivos de jogo; use por sua conta e risco, prefira uso pessoal/offline e não compartilhe os assets no jogo se quiser ser conservador. Veja também o [aviso do próprio FLS](https://github.com/Arstz/ForzaLiveryStudio).
+Alvos e formatos: FH5 Steam (arquivos soltos `.C_group/.header/.thumb.png`), FH4 Steam (idem, v4), FH6 Steam (`.thumb.webp`), FH6 Xbox app (pasta de container no `ContainersRoot` PGS) e FH4/FH5 Xbox app (append transacional no `containers.index` WGS). Status de validação, detalhes técnicos e riscos: [`docs/DIRECT_EXPORT.md`](docs/DIRECT_EXPORT.md).
+
+**Alternativa — `.3so` + ForzaLiveryStudio:** salve o `.3so` e abra no FLS 2.0.1+; use **Export** (PGS/asset folder no FH6; WGS / add new container no FH5/FH4 apontando para o `containers.index`). O FLS faz lock, backup em `.fls-wgs-backups/` e escrita atômica do índice.
+
+Os dois caminhos evitam totalmente scan/injeção de memória e automação do jogo rodando — o que reduz muito o risco em relação a ferramentas como forza-painter. Ainda assim **não é risco zero**: é uma ferramenta não oficial que mexe em save/arquivos de jogo; use por sua conta e risco, prefira uso pessoal/offline e guarde os backups. Veja também o [aviso do próprio FLS](https://github.com/Arstz/ForzaLiveryStudio).
 
 ## CLI
 
@@ -84,11 +99,14 @@ Isso evita totalmente scan/injeção de memória e automação do jogo rodando �
 # Só círculos e triângulos, CPU
 .\target\release\forza-vinyl-cli.exe generate logo.png --out out\logo --only circle,triangle --backend cpu
 
+# Gerar e já exportar direto para o FH5 Steam (com backup automático; jogo fechado)
+.\target\release\forza-vinyl-cli.exe generate logo.png --out out\logo --shapes 1500 --preset high --export-key fh5-steam
+
 # Informações da GPU
 .\target\release\forza-vinyl-cli.exe gpu-info
 ```
 
-Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--preview-size` (padrão 1024).
+Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--edge-emphasis` (padrão 2.5), `--no-smooth-bias`, `--preview-size` (padrão 1024) e `--export-key` (`fh4-steam`, `fh5-steam`, `fh5-xbox`, `fh4-xbox`, `fh6-steam`, `fh6-xbox`).
 
 Saídas: `<nome>.3so`, `<nome>.3so.json` (cópia legível do JSON do projeto), `<nome>.shapes.json`, `<nome>.preview.png` (transparente), `<nome>.target.png` (original ajustado ao canvas).
 
@@ -96,19 +114,20 @@ Para abrir uma imagem direto no app: `forza-vinyl-gui.exe caminho\para\imagem.pn
 
 ## Validação feita
 
-1. **Core**: 27 testes unitários + 2 de integração (`cargo test -p forza-vinyl-core --release`), incluindo comparação CPU × GPU do scoring (cobertura/spill idênticos, ganho dentro de 0,2%, cor ±1) e geração completa pelo backend GPU.
+1. **Core**: 41 testes unitários + 2 de integração (`cargo test -p forza-vinyl-core`), incluindo comparação CPU × GPU do scoring ponderado (cobertura/spill idênticos, ganho dentro de 0,3%, cor ±1), geração completa pelo backend GPU, payload/header nativos (`.C_group`/`header`), export FH5 Steam em pasta temporária (arquivos + backup) e round-trip do índice WGS.
 2. **`.3so` no ForzaLiveryStudio 2.0.1 oficial** (release `windows_x64.7z`, 13/12/2026): um projeto de 1500 formas gerado pelo CLI abriu no FLS com “Shapes loaded: 1500”, camadas com os quatro tipos nativos (Square, Circle, Triangle, Right triangle), cores e orientação corretas no canvas. Screenshot: [`docs/images/fls-2.0.1-validation.png`](docs/images/fls-2.0.1-validation.png).
-3. **GUI**: execução real no Windows (release) importando a imagem, geometrizando 1500 formas na GPU em 2,2 s (RMSE 3,27) e exibindo o resultado no preview “Reconstruído”.
+3. **GUI**: execução real no Windows (release) importando a imagem, geometrizando na GPU e exibindo o resultado no preview “Reconstruído”. Teste com logo em fundo transparente (só círculos): 1500 formas em ~5,5 s, texto pequeno legível (sem a parada prematura antiga).
+4. **Exportação direta**: a gravação dos arquivos foi executada no save real do **FH5 Steam** de desenvolvimento, com backup completo prévio (a conferência visual dentro do FH5 depende de abrir o jogo com o Steam reiniciado). **FH4, FH5 Xbox (WGS) e FH6 (PGS/Steam) ainda não foram validados em jogo** — use o `.3so` + FLS como fallback nesses casos.
 
-## Desempenho medido (RTX 3060 Ti, Vulkan)
+## Desempenho medido (RTX 3060 Ti, Vulkan, versão atual)
 
 | Execução | Tempo |
 | --- | --- |
-| Rascunho, 200 formas, imagem 512×512 (canvas 160) | ~0,2 s |
-| Equilibrado, 1500 formas, imagem 512×512 (canvas 256) | ~2,2 s |
-| Alto, 3000 formas, foto 512×512 (canvas 352) | ~6,2 s |
+| Equilibrado, 1500 formas, imagem 512×512 (canvas 384) | ~2,8 s |
+| Alto, 3000 formas, logo 640×360 transparente (canvas 512) | ~11,8 s |
+| Alto, 3000 formas, foto 512×512 (canvas 512) | ~11,7 s |
 
-No caminho GPU, o refinamento local roda no CPU (3 rodadas × 22 mutações no preset alto); a GPU pontua um lote grande de candidatos aleatórios por camada.
+No caminho GPU, a GPU pontua um lote grande de candidatos aleatórios por camada; refinamento local (2 rodadas × 16 mutações no preset alto) e resgate rodam no CPU.
 
 ## Formato e convenções
 
@@ -122,23 +141,24 @@ No caminho GPU, o refinamento local roda no CPU (3 rodadas × 22 mutações no p
 - `.3so`: gzip de JSON com `format = "fls_editor_project"`, `version = 8`, `root.children` = camadas **de baixo para cima**; cor em **BGRA** `[b,g,r,255]`.
 - Um grupo com N camadas é exportado com exatamente N formas — não precisa de template no jogo nem ungroup.
 
-Mais detalhes em [`docs/FORMAT.md`](docs/FORMAT.md) e [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Mais detalhes em [`docs/FORMAT.md`](docs/FORMAT.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) e [`docs/DIRECT_EXPORT.md`](docs/DIRECT_EXPORT.md).
 
 ## Estrutura
 
 ```
 crates/
-  core/   biblioteca: imagem, primitivas, rasterizador, gerador, GPU (wgpu), .3so, export
+  core/   biblioteca: imagem, primitivas, rasterizador, gerador, GPU (wgpu), .3so,
+          encoders nativos (C_group/header), detecção de jogos e exportação direta
   cli/    forza-vinyl-cli
   gui/    forza-vinyl-gui (eframe/egui)
-docs/     arquitetura e formato
+docs/     arquitetura, formato e exportação direta
 ```
 
 ## Limitações conhecidas
 
 - Gera **grupos de vinil** (não monta uma livery completa no carro; no jogo você aplica o grupo onde quiser).
-- Formas opacas, sem máscaras/opacidade parcial; transparência do PNG é tratada como recorte (alpha ≥ 128) com penalidade para formas que invadem a área transparente.
-- Exportação direta para o save (PGS/WGS) não está implementada nesta versão — quem grava no save é o ForzaLiveryStudio a partir do `.3so`.
+- Formas opacas, sem máscaras/opacidade parcial; transparência do PNG é tratada como recorte (alpha ≥ 128), com custo de spill proporcional a `(1 − alpha)³` para permitir refinar a borda.
+- Exportação direta: **FH5 Steam** é o alvo testado (gravação real com backup); **FH4 Steam, FH6 Steam, FH6 Xbox (PGS) e FH4/FH5 Xbox (WGS)** estão implementados conforme a documentação/código do FLS, mas ainda **não validados em jogo** nesta máquina. Nesses casos, o `.3so` + FLS é o fallback recomendado.
 - Resultados variam levemente entre CPU e GPU (float); a seed fixa dá resultados reproduzíveis no mesmo backend.
 - Imagens muito detalhadas (anime/fotos) ficam com aspecto “geometrizado” — quanto mais formas (até 3000) e maior o preset, melhor.
 

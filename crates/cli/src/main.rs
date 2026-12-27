@@ -89,9 +89,20 @@ struct GenerateArgs {
     /// Compute backend
     #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
     backend: BackendArg,
+    /// How much contours / line art outweigh flat areas (0 disables)
+    #[arg(long, default_value_t = 2.5)]
+    edge_emphasis: f32,
+    /// Do not prefer circles/squares over triangles
+    #[arg(long)]
+    no_smooth_bias: bool,
     /// Preview PNG size in pixels
     #[arg(long, default_value_t = 1024)]
     preview_size: u32,
+    /// After generating, export directly into the detected save of this game key
+    /// (e.g. "fh5-steam", "fh5-xbox", "fh4-xbox", "fh6-xbox", "fh6-steam").
+    /// The game must be closed; a backup is written first.
+    #[arg(long)]
+    export_key: Option<String>,
 }
 
 fn main() {
@@ -195,6 +206,8 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         enabled,
         background,
         use_gpu: !matches!(args.backend, BackendArg::Cpu),
+        edge_emphasis: args.edge_emphasis.clamp(0.0, 10.0),
+        smooth_bias: !args.no_smooth_bias,
     };
 
     let gpu = if matches!(args.backend, BackendArg::Cpu) {
@@ -306,6 +319,32 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!("Arquivos:");
     for p in [&path_3so, &path_json, &path_preview, &path_target, &path_debug_json] {
         println!("  {}", p.display());
+    }
+
+    if let Some(key) = &args.export_key {
+        let games = forza_vinyl_core::direct::detect_installed_games();
+        let Some(game) = games.into_iter().find(|g| g.key().eq_ignore_ascii_case(key)) else {
+            let known: Vec<String> = forza_vinyl_core::direct::detect_installed_games()
+                .iter()
+                .map(|g| format!("{} ({})", g.key(), g.display_name()))
+                .collect();
+            return Err(format!(
+                "jogo '{key}' não detectado. Detectados: {}",
+                if known.is_empty() { "nenhum".to_string() } else { known.join(", ") }
+            )
+            .into());
+        };
+        let report = forza_vinyl_core::direct::export_group_to_game(&game, &group, &name)?;
+        println!();
+        println!("Exportação direta: {} — container {}", game.display_name(), report.container_name);
+        println!("  Save: {}", report.save_dir.display());
+        if let Some(backup) = &report.backup_dir {
+            println!("  Backup: {}", backup.display());
+        }
+        println!("  Arquivos: {}", report.files.len());
+        if !report.note.is_empty() {
+            println!("  Obs.: {}", report.note);
+        }
     }
     outcome.layers.clear();
     Ok(())

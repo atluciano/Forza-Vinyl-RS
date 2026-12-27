@@ -5,19 +5,22 @@
 //! previews). No game process is touched: the actual save export is done by
 //! ForzaLiveryStudio opening the `.3so`.
 
+pub mod direct;
 pub mod export;
 pub mod fls;
 pub mod generator;
 pub mod gpu;
 pub mod model;
+pub mod native;
 pub mod raster;
 pub mod shapes;
 pub mod target;
 
 pub use generator::{
     generate, BackendPreference, GenerationConfig, GenerationOutcome, Progress, QualityPreset,
-    ShapeSelection, MAX_SHAPES,
+    ShapeSelection, DEFAULT_SPILL_COST, MAX_SHAPES,
 };
+pub use target::DEFAULT_EDGE_EMPHASIS;
 pub use model::{
     BackgroundMode, ShapeKind, ShapeLayer, VinylGroup, CANVAS_WORLD, HALF_CANVAS, NATIVE_SIZE,
 };

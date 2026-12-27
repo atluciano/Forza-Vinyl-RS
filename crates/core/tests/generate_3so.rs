@@ -41,6 +41,8 @@ fn draft_config(background: BackgroundMode, shapes: usize) -> GenerationConfig {
         enabled: ShapeSelection::all(),
         background,
         use_gpu: false,
+        edge_emphasis: 2.5,
+        smooth_bias: true,
     }
 }
 

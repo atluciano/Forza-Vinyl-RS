@@ -21,6 +21,7 @@ use eframe::egui::{
 };
 use image::RgbaImage;
 
+use forza_vinyl_core::direct::{self, DetectedGame, ExportReport};
 use forza_vinyl_core::export::{save_png, write_shapes_json, ShapesMeta};
 use forza_vinyl_core::fls::write_3so;
 use forza_vinyl_core::gpu::GpuContext;
@@ -28,7 +29,8 @@ use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
 use forza_vinyl_core::{
-    generate, GenerationConfig, GenerationOutcome, Progress, QualityPreset, ShapeKind, ShapeSelection, MAX_SHAPES,
+    generate, GenerationConfig, GenerationOutcome, Progress, QualityPreset, ShapeKind, ShapeSelection,
+    DEFAULT_EDGE_EMPHASIS, MAX_SHAPES,
 };
 
 const APP_TITLE: &str = "Forza Vinyl RS";
@@ -202,6 +204,12 @@ struct PersistedSettings {
     display_bg: Option<String>,
     #[serde(default)]
     display_bg_custom: Option<[u8; 3]>,
+    #[serde(default)]
+    edge_emphasis: Option<f32>,
+    #[serde(default)]
+    smooth_bias: Option<bool>,
+    #[serde(default)]
+    export_game_key: Option<String>,
 }
 
 struct UiConfig {
@@ -215,6 +223,8 @@ struct UiConfig {
     view_mode: ViewMode,
     display_bg: CanvasDisplayBg,
     display_bg_custom: [u8; 3],
+    edge_emphasis: f32,
+    smooth_bias: bool,
 }
 
 impl UiConfig {
@@ -238,6 +248,7 @@ struct Actions {
     open_fls: bool,
     pick_fls: bool,
     clear_fls: bool,
+    redetect_games: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +272,10 @@ struct ForzaVinylApp {
     dragging_curtain: bool,
     original_key: Option<(PathBuf, BgMode, [u8; 3])>,
     last_persisted_json: String,
+    games: Vec<DetectedGame>,
+    selected_game: Option<String>,
+    export_confirm: Option<usize>,
+    export_report: Option<ExportReport>,
 }
 
 impl ForzaVinylApp {
@@ -301,9 +316,19 @@ impl ForzaVinylApp {
             view_mode: ViewMode::Original,
             display_bg: CanvasDisplayBg::from_key(persisted.display_bg.as_deref().unwrap_or("checker")),
             display_bg_custom: persisted.display_bg_custom.unwrap_or([70, 70, 84]),
+            edge_emphasis: persisted.edge_emphasis.unwrap_or(DEFAULT_EDGE_EMPHASIS).clamp(0.0, 8.0),
+            smooth_bias: persisted.smooth_bias.unwrap_or(true),
         };
         let fls_exe = persisted.fls_exe.as_ref().map(PathBuf::from).filter(|p| p.is_file());
         let last_dir = persisted.last_dir.as_ref().map(PathBuf::from).filter(|p| p.is_dir());
+
+        // Detect installed Forza titles + saves once at startup (read-only).
+        let games = direct::detect_installed_games();
+        let selected_game = persisted
+            .export_game_key
+            .clone()
+            .filter(|key| games.iter().any(|g| &g.key() == key))
+            .or_else(|| games.iter().find(|g| g.has_save()).map(|g| g.key()));
 
         let status = match &gpu {
             Some(g) => Status::info(format!("GPU pronta: {}", g.label())),
@@ -327,6 +352,10 @@ impl ForzaVinylApp {
             dragging_curtain: false,
             original_key: None,
             last_persisted_json: String::new(),
+            games,
+            selected_game,
+            export_confirm: None,
+            export_report: None,
         };
         app.last_persisted_json = serde_json::to_string(&app.persisted_snapshot()).unwrap_or_default();
         if let Some(path) = initial_image {
@@ -353,6 +382,9 @@ impl ForzaVinylApp {
             enabled: Some(self.config.enabled),
             display_bg: Some(self.config.display_bg.key().to_string()),
             display_bg_custom: Some(self.config.display_bg_custom),
+            edge_emphasis: Some(self.config.edge_emphasis),
+            smooth_bias: Some(self.config.smooth_bias),
+            export_game_key: self.selected_game.clone(),
         }
     }
 
@@ -381,14 +413,23 @@ impl ForzaVinylApp {
             enabled,
             background: self.config.background(),
             use_gpu: self.config.use_gpu,
+            edge_emphasis: self.config.edge_emphasis.clamp(0.0, 8.0),
+            smooth_bias: self.config.smooth_bias,
         }
     }
 
     fn config_fingerprint(config: &GenerationConfig) -> u64 {
         let mut h = DefaultHasher::new();
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}",
-            config.shape_count, config.seed, config.preset, config.enabled, config.background, config.use_gpu
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            config.shape_count,
+            config.seed,
+            config.preset,
+            config.enabled,
+            config.background,
+            config.use_gpu,
+            config.edge_emphasis,
+            config.smooth_bias
         )
         .hash(&mut h);
         h.finish()
@@ -812,6 +853,136 @@ impl ForzaVinylApp {
             self.fls_exe = None;
             self.status = Status::info("Executável do ForzaLiveryStudio removido das configurações.");
         }
+        if actions.redetect_games {
+            self.games = direct::detect_installed_games();
+            let selected_ok = self
+                .selected_game
+                .as_ref()
+                .map(|k| self.games.iter().any(|g| &g.key() == k))
+                .unwrap_or(false);
+            if !selected_ok {
+                self.selected_game = self.games.iter().find(|g| g.has_save()).map(|g| g.key());
+            }
+            let found: Vec<String> = self.games.iter().map(|g| g.display_name()).collect();
+            self.status = if found.is_empty() {
+                Status::info("Nenhum Forza Horizon instalado foi detectado (FH4, FH5 ou FH6).")
+            } else {
+                Status::success(format!("Jogos detectados: {}", found.join(" · ")))
+            };
+        }
+    }
+
+    /// Runs the direct export to the selected game (blocking, with backup).
+    fn run_direct_export(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx).cloned() else {
+            return;
+        };
+        let Some(result) = self.result.as_ref() else {
+            self.status = Status::error("Gere um grupo antes de exportar.");
+            return;
+        };
+        self.status = Status::info(format!("Exportando para {}… (backup + escrita no save)", game.display_name()));
+        match direct::export_group_to_game(&game, &result.group, &result.group.name) {
+            Ok(report) => {
+                self.status = Status::success(format!(
+                    "Exportado para {} — container {} (backup em {}).",
+                    game.display_name(),
+                    report.container_name,
+                    report
+                        .backup_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "nenhum (arquivo novo)".to_string())
+                ));
+                self.export_report = Some(report);
+            }
+            Err(err) => {
+                self.status = Status::error(format!("Falha na exportação direta: {err}"));
+            }
+        }
+    }
+
+    /// Confirmation and result windows for the direct export.
+    fn export_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(idx) = self.export_confirm {
+            if let Some(game) = self.games.get(idx).cloned() {
+                let mut confirm = false;
+                let mut cancel = false;
+                egui::Window::new("Exportar direto para o jogo")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.label(RichText::new(game.display_name()).strong().size(15.0).color(ACCENT_SOFT));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Destino do save:").strong());
+                        ui.label(RichText::new(game.save_label()).size(12.0));
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "• O jogo precisa estar fechado (o app recusa exportar com um Forza aberto).\n• Um backup dos arquivos atuais do save é feito antes de qualquer escrita.\n• Um container novo é criado; nenhum vinil existente é sobrescrito.\n• Exportação offline: nada é injetado no processo do jogo. Ainda assim, é uma ferramenta não oficial — use por sua conta e risco.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_WEAK),
+                        );
+                        if !game.note.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&game.note).size(11.5).color(WARN_YELLOW));
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let go = egui::Button::new(
+                                RichText::new("Exportar para o jogo").strong().color(Color32::from_rgb(20, 14, 8)),
+                            )
+                            .fill(ACCENT);
+                            if ui.add(go).clicked() {
+                                confirm = true;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if confirm {
+                    self.export_confirm = None;
+                    self.run_direct_export(idx);
+                } else if cancel {
+                    self.export_confirm = None;
+                }
+            } else {
+                self.export_confirm = None;
+            }
+        }
+
+        if let Some(report) = self.export_report.clone() {
+            let mut close = false;
+            egui::Window::new("Exportação concluída")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(RichText::new("Grupo exportado para o jogo").strong().size(15.0).color(OK_GREEN));
+                    ui.add_space(4.0);
+                    ui.label(format!("Jogo: {} ({})", report.title.label(), report.store.label()));
+                    ui.label(format!("Container: {}", report.container_name));
+                    ui.label(RichText::new(format!("Save: {}", report.save_dir.display())).size(12.0));
+                    if let Some(backup) = &report.backup_dir {
+                        ui.label(RichText::new(format!("Backup: {}", backup.display())).size(12.0));
+                    }
+                    ui.label(RichText::new(format!("Arquivos gravados: {}", report.files.len())).size(12.0));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&report.note).size(12.0).color(WARN_YELLOW));
+                    ui.add_space(8.0);
+                    if ui.button("Fechar").clicked() {
+                        close = true;
+                    }
+                });
+            if close {
+                self.export_report = None;
+            }
+        }
     }
 
     // -------------------- UI: top bar --------------------
@@ -978,6 +1149,25 @@ impl ForzaVinylApp {
                         }
 
                         ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Ênfase em contornos");
+                            ui.add(
+                                egui::Slider::new(&mut self.config.edge_emphasis, 0.0..=5.0)
+                                    .fixed_decimals(1)
+                                    .show_value(true),
+                            );
+                        });
+                        ui.label(
+                            RichText::new("Maior = contornos/letras recebem mais formas; menor = trata tudo igual (mais 'mosaico').")
+                                .weak()
+                                .size(11.0),
+                        );
+                        ui.checkbox(
+                            &mut self.config.smooth_bias,
+                            RichText::new("Preferir formas suaves (mais círculos/quadrados, menos triângulos)").size(12.5),
+                        );
+
+                        ui.add_space(6.0);
                         match &self.gpu {
                             Some(_) => {
                                 ui.checkbox(&mut self.config.use_gpu, RichText::new("Usar GPU (wgpu) para pontuar candidatos").size(12.5));
@@ -1071,8 +1261,76 @@ impl ForzaVinylApp {
                             });
                         });
 
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Exportar para o jogo (método FLS)").size(12.5).color(ACCENT_SOFT));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Exportar direto para o jogo").size(12.5).color(ACCENT_SOFT));
+                        ui.horizontal(|ui| {
+                            ui.label("Jogo");
+                            let sel_text = self
+                                .selected_game
+                                .as_ref()
+                                .and_then(|k| self.games.iter().find(|g| &g.key() == k))
+                                .map(|g| g.display_name())
+                                .unwrap_or_else(|| "Nenhum Forza detectado".to_string());
+                            egui::ComboBox::from_id_salt("export_game_combo")
+                                .width(214.0)
+                                .selected_text(sel_text)
+                                .show_ui(ui, |ui| {
+                                    for g in &self.games {
+                                        let text = if g.has_save() {
+                                            format!("{} — {}", g.title.label(), g.store.label())
+                                        } else {
+                                            format!("{} — {} (sem save)", g.title.label(), g.store.label())
+                                        };
+                                        ui.selectable_value(&mut self.selected_game, Some(g.key()), text);
+                                    }
+                                });
+                        });
+                        let selected_idx: Option<usize> = self
+                            .selected_game
+                            .as_ref()
+                            .and_then(|k| self.games.iter().position(|g| &g.key() == k));
+                        if let Some(g) = selected_idx.and_then(|i| self.games.get(i)) {
+                            ui.label(RichText::new(g.save_label()).weak().size(11.0));
+                            if !g.has_save() && !g.note.is_empty() {
+                                ui.label(RichText::new(&g.note).color(WARN_YELLOW).size(11.0));
+                            }
+                        } else if self.games.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhum Forza Horizon instalado detectado (FH4, FH5 ou FH6).")
+                                    .weak()
+                                    .size(11.5),
+                            );
+                        }
+                        if ui.small_button("Detectar jogos novamente").clicked() {
+                            actions.redetect_games = true;
+                        }
+                        let can_export = selected_idx
+                            .and_then(|i| self.games.get(i))
+                            .map(|g| g.has_save())
+                            .unwrap_or(false)
+                            && !running;
+                        let export_text = RichText::new("Exportar para o jogo")
+                            .strong()
+                            .color(if can_export { Color32::from_rgb(20, 14, 8) } else { Color32::from_gray(120) });
+                        let export_btn = egui::Button::new(export_text)
+                            .fill(if can_export { ACCENT } else { Color32::from_rgb(54, 54, 64) })
+                            .corner_radius(CornerRadius::same(8));
+                        if ui
+                            .add_enabled(can_export, export_btn.min_size(Vec2::new(ui.available_width(), 34.0)))
+                            .clicked()
+                        {
+                            if let Some(i) = selected_idx {
+                                self.export_confirm = Some(i);
+                            }
+                        }
+                        ui.label(
+                            RichText::new("Offline: grava o container nativo direto no save, com backup antes. Jogo fechado; nenhum vinil existente é sobrescrito.")
+                                .weak()
+                                .size(11.0),
+                        );
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Alternativa: exportar via ForzaLiveryStudio (.3so)").size(12.5).color(ACCENT_SOFT));
                         ui.label(
                             RichText::new(
                                 "1. Salve o .3so e abra no ForzaLiveryStudio (ou use o botão abaixo).\n2. No FLS: Export → escolha o jogo (FH6/FH5) → PGS/asset folder ou WGS.\n3. Jogo fechado e nuvem sincronizada; faça backup do save.",
@@ -1391,6 +1649,7 @@ impl eframe::App for ForzaVinylApp {
             .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| self.central_panel(ui));
 
+        self.export_dialogs(&ctx);
         self.persist_if_changed();
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
