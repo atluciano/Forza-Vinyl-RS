@@ -95,6 +95,15 @@ struct GenerateArgs {
     /// Do not prefer circles/squares over triangles
     #[arg(long)]
     no_smooth_bias: bool,
+    /// Disable the post-generation layer compaction (fewer layers)
+    #[arg(long)]
+    no_compact: bool,
+    /// Disable the marginal-gain auto stop
+    #[arg(long)]
+    no_auto_stop: bool,
+    /// Disable structure-aware candidate proposals (for A/B comparison)
+    #[arg(long)]
+    no_structure: bool,
     /// Preview PNG size in pixels
     #[arg(long, default_value_t = 1024)]
     preview_size: u32,
@@ -208,6 +217,9 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         use_gpu: !matches!(args.backend, BackendArg::Cpu),
         edge_emphasis: args.edge_emphasis.clamp(0.0, 10.0),
         smooth_bias: !args.no_smooth_bias,
+        compact: !args.no_compact,
+        auto_stop: !args.no_auto_stop,
+        structured: !args.no_structure,
     };
 
     let gpu = if matches!(args.backend, BackendArg::Cpu) {
@@ -309,8 +321,14 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         outcome.shape_count_requested,
         outcome.rmse,
         outcome.backend_used,
-        if outcome.cancelled { " | CANCELADO" } else if !outcome.completed { " | parada antecipada (convergiu)" } else { "" }
+        if outcome.cancelled { " | CANCELADO" } else if !outcome.completed { " | parada antecipada (ganho marginal/convergiu)" } else { "" }
     );
+    if let Some(c) = &outcome.compaction {
+        println!(
+            "Compactação: {} → {} camadas ({} removidas) | RMSE {:.2} → {:.2}",
+            c.before_count, c.after_count, c.removed, c.before_rmse, c.after_rmse
+        );
+    }
     if let Some(err) = &outcome.gpu_error {
         if !outcome.backend_used.starts_with("GPU (wgpu):") {
             println!("GPU: {err}");

@@ -15,6 +15,10 @@ Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em u
 - **Interface gráfica** (`forza-vinyl-gui`, eframe/egui 0.38) em pt-BR, tema escuro.
 - **Importar imagem** por diálogo, arrastando e soltando na janela ou passando o caminho na linha de comando.
 - **Geometrização** com as 4 primitivas nativas (ids 101-104), orçamento de até 3.000 formas, seed reproduzível e 3 presets (Rascunho 192 px, Equilibrado 384 px, Alta qualidade 512 px de canvas de trabalho).
+- **Fase 1 — “inteligente” e econômico em camadas**:
+  - **propostas estruturadas** derivadas da própria imagem (paleta → componentes → retângulos exatos, elipses, triângulos e furos) competem com o lote aleatório: um “H” vira 3 Squares em vez de dezenas de círculos;
+  - **parada por ganho marginal** e **compactação** pós-geração (poda das camadas de menor contribuição com guarda de RMSE), ambos opcionais na GUI e na CLI;
+  - medido no logo Hoonigan: 400 camadas com RMSE 6,67 (motor antigo: 10,75); 1101 camadas com RMSE 3,08 (motor antigo com 1500: 4,32). Detalhes em [`docs/PHASE1.md`](docs/PHASE1.md).
 - **Suavidade / menos “cara de geometria”**:
   - **peso por contornos** (Sobel + dilatação): linhas, letras e bordas valem mais que áreas lisas — controle “Ênfase em contornos” (0–5, padrão 2,5);
   - **viés para formas suaves**: mais círculos/quadrados, menos triângulos (opcional);
@@ -64,6 +68,7 @@ Binários gerados:
    - **Formas**: quantidade desejada (50–3000; 1500 é um bom começo, 3000 para máximo detalhe);
    - **Seed** (mesma seed + mesmas opções = mesmas formas) e **Primitivas**;
    - **Ênfase em contornos** (0–5; padrão 2,5) e **Preferir formas suaves**;
+   - **Propor formas estruturadas**, **Compactar camadas ao final** e **Parar quando o ganho ficar marginal** — os três ligados por padrão e voltados a usar o mínimo de camadas;
    - **Usar GPU (wgpu)** (se disponível; o topo mostra o adaptador, ex.: `GPU NVIDIA GeForce RTX 3060 Ti (Vulkan)`).
 4. Clique em **Geometrizar**. O preview “Reconstruído” atualiza ao vivo; dá para cancelar e exportar o resultado parcial.
 5. Compare com **Original** / **Sobreposição** (arraste a linha central), troque o fundo do preview e use zoom/pan à vontade.
@@ -106,7 +111,7 @@ Os dois caminhos evitam totalmente scan/injeção de memória e automação do j
 .\target\release\forza-vinyl-cli.exe gpu-info
 ```
 
-Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--edge-emphasis` (padrão 2.5), `--no-smooth-bias`, `--preview-size` (padrão 1024) e `--export-key` (`fh4-steam`, `fh5-steam`, `fh5-xbox`, `fh4-xbox`, `fh6-steam`, `fh6-xbox`).
+Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--edge-emphasis` (padrão 2.5), `--no-smooth-bias`, `--no-structure`, `--no-compact`, `--no-auto-stop` (A/B e economia de camadas), `--preview-size` (padrão 1024) e `--export-key` (`fh4-steam`, `fh5-steam`, `fh5-xbox`, `fh4-xbox`, `fh6-steam`, `fh6-xbox`).
 
 Saídas: `<nome>.3so`, `<nome>.3so.json` (cópia legível do JSON do projeto), `<nome>.shapes.json`, `<nome>.preview.png` (transparente), `<nome>.target.png` (original ajustado ao canvas).
 
@@ -114,10 +119,11 @@ Para abrir uma imagem direto no app: `forza-vinyl-gui.exe caminho\para\imagem.pn
 
 ## Validação feita
 
-1. **Core**: 41 testes unitários + 2 de integração (`cargo test -p forza-vinyl-core`), incluindo comparação CPU × GPU do scoring ponderado (cobertura/spill idênticos, ganho dentro de 0,3%, cor ±1), geração completa pelo backend GPU, payload/header nativos (`.C_group`/`header`), export FH5 Steam em pasta temporária (arquivos + backup) e round-trip do índice WGS.
+1. **Core**: 46 testes unitários + 2 de integração (`cargo test -p forza-vinyl-core`), incluindo comparação CPU × GPU do scoring ponderado (cobertura/spill idênticos, ganho dentro de 0,3%, cor ±1), geração completa pelo backend GPU, payload/header nativos (`.C_group`/`header`), export FH5 Steam em pasta temporária (arquivos + backup), round-trip do índice WGS, detecção de retângulos/elipses estruturadas, prova de que candidatos estruturados melhoram o RMSE com o mesmo nº de camadas, e poda/auto-stop reduzindo camadas com qualidade equivalente.
 2. **`.3so` no ForzaLiveryStudio 2.0.1 oficial** (release `windows_x64.7z`, 13/12/2026): um projeto de 1500 formas gerado pelo CLI abriu no FLS com “Shapes loaded: 1500”, camadas com os quatro tipos nativos (Square, Circle, Triangle, Right triangle), cores e orientação corretas no canvas. Screenshot: [`docs/images/fls-2.0.1-validation.png`](docs/images/fls-2.0.1-validation.png).
 3. **GUI**: execução real no Windows (release) importando a imagem, geometrizando na GPU e exibindo o resultado no preview “Reconstruído”. Teste com logo em fundo transparente (só círculos): 1500 formas em ~5,5 s, texto pequeno legível (sem a parada prematura antiga).
 4. **Exportação direta**: a gravação dos arquivos foi executada no save real do **FH5 Steam** de desenvolvimento, com backup completo prévio (a conferência visual dentro do FH5 depende de abrir o jogo com o Steam reiniciado). **FH4, FH5 Xbox (WGS) e FH6 (PGS/Steam) ainda não foram validados em jogo** — use o `.3so` + FLS como fallback nesses casos.
+5. **Fase 1 (economia de camadas)**: benchmarks no logo Hoonigan e em foto, com A/B contra o motor antigo (`--no-structure --no-compact --no-auto-stop`); números em [`docs/PHASE1.md`](docs/PHASE1.md).
 
 ## Desempenho medido (RTX 3060 Ti, Vulkan, versão atual)
 
@@ -127,7 +133,7 @@ Para abrir uma imagem direto no app: `forza-vinyl-gui.exe caminho\para\imagem.pn
 | Alto, 3000 formas, logo 640×360 transparente (canvas 512) | ~11,8 s |
 | Alto, 3000 formas, foto 512×512 (canvas 512) | ~11,7 s |
 
-No caminho GPU, a GPU pontua um lote grande de candidatos aleatórios por camada; refinamento local (2 rodadas × 16 mutações no preset alto) e resgate rodam no CPU.
+No caminho GPU, a GPU pontua um lote grande de candidatos aleatórios **+ ~96 candidatos estruturados** por camada; refinamento local (2 rodadas × 16 mutações no preset alto), resgate, auto-stop e compactação rodam no CPU. Estes números são do motor antigo (sem Fase 1); os comparativos de economia estão em `docs/PHASE1.md`.
 
 ## Formato e convenções
 
@@ -141,14 +147,14 @@ No caminho GPU, a GPU pontua um lote grande de candidatos aleatórios por camada
 - `.3so`: gzip de JSON com `format = "fls_editor_project"`, `version = 8`, `root.children` = camadas **de baixo para cima**; cor em **BGRA** `[b,g,r,255]`.
 - Um grupo com N camadas é exportado com exatamente N formas — não precisa de template no jogo nem ungroup.
 
-Mais detalhes em [`docs/FORMAT.md`](docs/FORMAT.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) e [`docs/DIRECT_EXPORT.md`](docs/DIRECT_EXPORT.md).
+Mais detalhes em [`docs/FORMAT.md`](docs/FORMAT.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/DIRECT_EXPORT.md`](docs/DIRECT_EXPORT.md) e [`docs/PHASE1.md`](docs/PHASE1.md).
 
 ## Estrutura
 
 ```
 crates/
   core/   biblioteca: imagem, primitivas, rasterizador, gerador, GPU (wgpu), .3so,
-          encoders nativos (C_group/header), detecção de jogos e exportação direta
+          encoders nativos (C_group/header), estrutura/compactação, detecção de jogos e exportação direta
   cli/    forza-vinyl-cli
   gui/    forza-vinyl-gui (eframe/egui)
 docs/     arquitetura, formato e exportação direta

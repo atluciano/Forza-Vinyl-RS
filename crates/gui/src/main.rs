@@ -29,7 +29,7 @@ use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
 use forza_vinyl_core::{
-    generate, GenerationConfig, GenerationOutcome, Progress, QualityPreset, ShapeKind, ShapeSelection,
+    generate, CompactionStats, GenerationConfig, GenerationOutcome, Progress, QualityPreset, ShapeKind, ShapeSelection,
     DEFAULT_EDGE_EMPHASIS, MAX_SHAPES,
 };
 
@@ -177,6 +177,7 @@ struct ResultState {
     source_stem: String,
     config: GenerationConfig,
     fingerprint: u64,
+    compaction: Option<CompactionStats>,
 }
 
 /// Persisted settings (`%APPDATA%/forza-vinyl-rs/settings.json`).
@@ -209,6 +210,12 @@ struct PersistedSettings {
     #[serde(default)]
     smooth_bias: Option<bool>,
     #[serde(default)]
+    compact: Option<bool>,
+    #[serde(default)]
+    auto_stop: Option<bool>,
+    #[serde(default)]
+    structured: Option<bool>,
+    #[serde(default)]
     export_game_key: Option<String>,
 }
 
@@ -225,6 +232,9 @@ struct UiConfig {
     display_bg_custom: [u8; 3],
     edge_emphasis: f32,
     smooth_bias: bool,
+    compact: bool,
+    auto_stop: bool,
+    structured: bool,
 }
 
 impl UiConfig {
@@ -318,6 +328,9 @@ impl ForzaVinylApp {
             display_bg_custom: persisted.display_bg_custom.unwrap_or([70, 70, 84]),
             edge_emphasis: persisted.edge_emphasis.unwrap_or(DEFAULT_EDGE_EMPHASIS).clamp(0.0, 8.0),
             smooth_bias: persisted.smooth_bias.unwrap_or(true),
+            compact: persisted.compact.unwrap_or(true),
+            auto_stop: persisted.auto_stop.unwrap_or(true),
+            structured: persisted.structured.unwrap_or(true),
         };
         let fls_exe = persisted.fls_exe.as_ref().map(PathBuf::from).filter(|p| p.is_file());
         let last_dir = persisted.last_dir.as_ref().map(PathBuf::from).filter(|p| p.is_dir());
@@ -384,6 +397,9 @@ impl ForzaVinylApp {
             display_bg_custom: Some(self.config.display_bg_custom),
             edge_emphasis: Some(self.config.edge_emphasis),
             smooth_bias: Some(self.config.smooth_bias),
+            compact: Some(self.config.compact),
+            auto_stop: Some(self.config.auto_stop),
+            structured: Some(self.config.structured),
             export_game_key: self.selected_game.clone(),
         }
     }
@@ -415,13 +431,16 @@ impl ForzaVinylApp {
             use_gpu: self.config.use_gpu,
             edge_emphasis: self.config.edge_emphasis.clamp(0.0, 8.0),
             smooth_bias: self.config.smooth_bias,
+            compact: self.config.compact,
+            auto_stop: self.config.auto_stop,
+            structured: self.config.structured,
         }
     }
 
     fn config_fingerprint(config: &GenerationConfig) -> u64 {
         let mut h = DefaultHasher::new();
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
             config.shape_count,
             config.seed,
             config.preset,
@@ -429,7 +448,10 @@ impl ForzaVinylApp {
             config.background,
             config.use_gpu,
             config.edge_emphasis,
-            config.smooth_bias
+            config.smooth_bias,
+            config.compact,
+            config.auto_stop,
+            config.structured
         )
         .hash(&mut h);
         h.finish()
@@ -663,15 +685,35 @@ impl ForzaVinylApp {
                 source_stem: job.source_stem.clone(),
                 config: job.config.clone(),
                 fingerprint: job.fingerprint,
+                compaction: outcome.compaction.clone(),
             });
 
             let secs = outcome.elapsed_ms as f64 / 1000.0;
+            let compact_note = outcome
+                .compaction
+                .as_ref()
+                .filter(|c| c.removed > 0)
+                .map(|c| format!(" ({} → {} camadas após compactação)", c.before_count, c.after_count))
+                .unwrap_or_default();
             self.status = if outcome.cancelled {
-                Status::info(format!("Cancelado: {layers} formas parciais em {secs:.1}s — dá para exportar o resultado parcial."))
+                Status::info(format!(
+                    "Cancelado: {layers} formas parciais em {secs:.1}s{compact_note} — dá para exportar o resultado parcial."
+                ))
             } else if outcome.completed {
-                Status::success(format!("Pronto: {layers} formas em {secs:.1}s ({})", short_backend(&outcome.backend_used)))
+                Status::success(format!(
+                    "Pronto: {layers} formas em {secs:.1}s{compact_note} ({})",
+                    short_backend(&outcome.backend_used)
+                ))
+            } else if outcome.gpu_error.is_none() && layers < outcome.shape_count_requested && outcome.rmse > 0.0 {
+                Status::success(format!(
+                    "Pronto: {layers} formas (limite {}; parada por ganho marginal){compact_note} em {secs:.1}s.",
+                    outcome.shape_count_requested
+                ))
             } else {
-                Status::success(format!("Convergiu com {layers}/{requested} formas em {secs:.1}s — erro restante baixo.", requested = outcome.shape_count_requested))
+                Status::success(format!(
+                    "Convergiu com {layers}/{} formas em {secs:.1}s{compact_note} — erro restante baixo.",
+                    outcome.shape_count_requested
+                ))
             };
         } else if let Some(err) = fail_msg {
             self.job = None;
@@ -1157,15 +1199,31 @@ impl ForzaVinylApp {
                                     .show_value(true),
                             );
                         });
-                        ui.label(
-                            RichText::new("Maior = contornos/letras recebem mais formas; menor = trata tudo igual (mais 'mosaico').")
-                                .weak()
-                                .size(11.0),
-                        );
+                        ui.label(RichText::new("Mais = contornos/letras valem mais; menos = trata tudo igual.").weak().size(11.0));
                         ui.checkbox(
                             &mut self.config.smooth_bias,
-                            RichText::new("Preferir formas suaves (mais círculos/quadrados, menos triângulos)").size(12.5),
+                            RichText::new("Preferir formas suaves (menos triângulos)").size(12.5),
+                        )
+                        .on_hover_text("Dá mais peso a círculos/quadrados na amostragem; triângulos só aparecem quando ajudam de verdade.");
+                        ui.checkbox(
+                            &mut self.config.structured,
+                            RichText::new("Propor formas estruturadas (mais inteligente)").size(12.5),
+                        )
+                        .on_hover_text(
+                            "Detecta retângulos, elipses e triângulos a partir da própria imagem (barras, letras, molduras e furos) e os coloca na disputa de candidatos — uma barra vira 1 forma em vez de várias.",
                         );
+                        ui.checkbox(
+                            &mut self.config.compact,
+                            RichText::new("Compactar camadas ao final (menos formas)").size(12.5),
+                        )
+                        .on_hover_text(
+                            "Depois de gerar, remove as camadas de menor contribuição (formas empilhadas/redundantes) e confere o RMSE resultante.",
+                        );
+                        ui.checkbox(
+                            &mut self.config.auto_stop,
+                            RichText::new("Parar quando o ganho ficar marginal").size(12.5),
+                        )
+                        .on_hover_text("Interrompe a geração quando uma camada nova melhora quase nada — evita gastar centenas de camadas na cauda.");
 
                         ui.add_space(6.0);
                         match &self.gpu {
@@ -1233,10 +1291,22 @@ impl ForzaVinylApp {
                                 .color(Color32::WHITE),
                         );
                         ui.label(RichText::new(format!("Backend: {}", res.backend)).weak().size(11.5));
+                        if let Some(c) = &res.compaction {
+                            if c.removed > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Compactação: {} → {} camadas (RMSE {:.2} → {:.2})",
+                                        c.before_count, c.after_count, c.before_rmse, c.after_rmse
+                                    ))
+                                    .color(ACCENT_SOFT)
+                                    .size(12.0),
+                                );
+                            }
+                        }
                         if res.cancelled {
                             ui.label(RichText::new("Resultado parcial (cancelado) — exportável.").color(WARN_YELLOW).size(12.0));
                         } else if !res.completed {
-                            ui.label(RichText::new("Parada antecipada: o erro não reduzia mais.").color(WARN_YELLOW).size(12.0));
+                            ui.label(RichText::new("Parada antecipada (ganho marginal ou convergiu).").color(WARN_YELLOW).size(12.0));
                         }
                         let stale = self.result_is_stale();
                         if stale {

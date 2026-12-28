@@ -43,6 +43,9 @@ fn draft_config(background: BackgroundMode, shapes: usize) -> GenerationConfig {
         use_gpu: false,
         edge_emphasis: 2.5,
         smooth_bias: true,
+        compact: false,
+        auto_stop: false,
+        structured: false,
     }
 }
 

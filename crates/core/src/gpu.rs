@@ -899,6 +899,9 @@ mod tests {
             use_gpu: true,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
+            compact: false,
+            auto_stop: false,
+            structured: false,
         };
         let cancel = AtomicBool::new(false);
         let gpu_out = generate(&src, &config, Some(&ctx), &cancel, &mut |_| {});

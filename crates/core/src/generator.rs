@@ -183,6 +183,33 @@ pub struct GenerationConfig {
     /// Prefer circles/squares over triangles (smoother look, fewer facets).
     #[serde(default = "default_true")]
     pub smooth_bias: bool,
+    /// Remove low-contribution layers after generation (fewer layers, same look).
+    #[serde(default = "default_true")]
+    pub compact: bool,
+    /// Stop adding layers when the gain becomes marginal (very small).
+    #[serde(default = "default_true")]
+    pub auto_stop: bool,
+    /// Inject structure-aware candidates derived from the target image.
+    #[serde(default = "default_true")]
+    pub structured: bool,
+}
+
+/// Auto-stop threshold: stop when a layer improves the weighted energy by less
+/// than this fraction of the initial energy.
+const AUTO_STOP_GAIN_RATIO: f64 = 1e-6;
+
+/// Compaction: layers whose removal costs at most this fraction of the average
+/// layer contribution are pruned (with a guard on the resulting RMSE).
+const COMPACTION_RATIO: f32 = 0.10;
+
+/// Summary of the post-generation compaction pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionStats {
+    pub before_count: usize,
+    pub after_count: usize,
+    pub removed: usize,
+    pub before_rmse: f32,
+    pub after_rmse: f32,
 }
 
 fn default_edge_emphasis() -> f32 {
@@ -204,6 +231,9 @@ impl GenerationConfig {
             use_gpu: true,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
+            compact: true,
+            auto_stop: true,
+            structured: true,
         }
     }
 
@@ -384,6 +414,8 @@ pub struct GenerationOutcome {
     pub work_res: u32,
     pub backend_used: String,
     pub gpu_error: Option<String>,
+    /// Present when the compaction pass removed at least one layer.
+    pub compaction: Option<CompactionStats>,
 }
 
 /// Alias kept for API symmetry with `BackendPreference` in the CLI/GUI.
@@ -432,9 +464,20 @@ fn run_generation(
     }
 
     let mut state = CanvasState::new(target);
+    let initial_energy = state.energy.max(1e-9);
     let mut layers: Vec<ShapeLayer> = Vec::with_capacity(total);
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut sampler = Sampler::new(target, enabled.clone(), config.smooth_bias);
+    // Structure-aware candidates derived from the target image (rectangles for
+    // bars/blocks, ellipses for round shapes, triangles for slanted shapes).
+    let structured: Vec<Candidate> = if config.structured {
+        crate::structure::build_structured_candidates(target)
+            .into_iter()
+            .filter(|c| enabled.contains(&c.kind))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut gpu_error: Option<String> = None;
     let mut gpu_scorer: Option<GpuScorer> = None;
@@ -488,6 +531,21 @@ fn run_generation(
                     scale_y: 2.0,
                     rotation: 0.0,
                 });
+            }
+        }
+        // Inject structure-aware candidates: the 48 largest every layer plus a
+        // rotating window over the rest so every structured proposal is scored
+        // periodically without bloating each batch.
+        if !structured.is_empty() {
+            let always = 48.min(structured.len());
+            cands.extend_from_slice(&structured[..always]);
+            let rest = structured.len() - always;
+            if rest > 0 {
+                let take = 48.min(rest);
+                let start = layer_idx.wrapping_mul(37) % rest;
+                for k in 0..take {
+                    cands.push(structured[always + (start + k) % rest]);
+                }
             }
         }
 
@@ -614,11 +672,31 @@ fn run_generation(
                 work_res: target.width,
             });
         }
+
+        // 6) Marginal-gain auto stop: once an accepted layer contributes less
+        // than a tiny fraction of the initial energy, further layers are noise.
+        let gain = best_score.gain as f64;
+        if config.auto_stop && layers.len() >= 24 && gain < AUTO_STOP_GAIN_RATIO * initial_energy {
+            break;
+        }
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let rmse = state.rmse();
+    let before_rmse = state.rmse();
     let completed = !cancelled && layers.len() >= total;
+
+    // Post-generation compaction: drop the layers with the smallest visible
+    // contribution (stacked/redundant shapes) while guarding the RMSE.
+    let mut compaction: Option<CompactionStats> = None;
+    let mut layers = layers;
+    if config.compact && layers.len() >= 12 {
+        let (compacted, stats) = compact_layers(target, &layers, COMPACTION_RATIO, 12);
+        if stats.removed > 0 {
+            layers = compacted;
+            compaction = Some(stats);
+        }
+    }
+    let rmse = compaction.as_ref().map(|c| c.after_rmse).unwrap_or(before_rmse);
 
     let backend_used = if gpu_used && gpu_error.is_none() {
         format!("GPU (wgpu): {}", gpu.map(|g| g.adapter_name.as_str()).unwrap_or("desconhecida"))
@@ -646,6 +724,7 @@ fn run_generation(
         work_res: target.width,
         backend_used,
         gpu_error,
+        compaction,
     }
 }
 
@@ -1173,6 +1252,230 @@ fn mutate_candidate(rng: &mut ChaCha8Rng, base: &Candidate, round: u32, rounds: 
     c
 }
 
+/// Replays finished layers into a fresh `CanvasState` (for verification and
+/// compaction).
+fn replay_state(target: &TargetCanvas, layers: &[ShapeLayer]) -> CanvasState {
+    let mut state = CanvasState::new(target);
+    for l in layers {
+        let c = Candidate {
+            kind: l.kind,
+            x: l.x,
+            y: l.y,
+            scale_x: l.scale_x,
+            scale_y: l.scale_y,
+            rotation: l.rotation,
+        };
+        apply_candidate(target, &mut state, &c, l.color);
+    }
+    state
+}
+
+/// Calls `f(index)` for every working-grid pixel covered by `layer` (same
+/// pixel-centre test as the scorer, skew-aware).
+fn for_each_layer_pixel(target: &TargetCanvas, layer: &ShapeLayer, mut f: impl FnMut(usize)) {
+    if layer.scale_x <= 0.0 || layer.scale_y <= 0.0 || !layer.scale_x.is_finite() || !layer.scale_y.is_finite() {
+        return;
+    }
+    let (min_x, min_y, max_x, max_y) = world_aabb(layer);
+    let px = target.px_size;
+    let w = target.width as i32;
+    let h = target.height as i32;
+    let x0 = (((min_x + HALF_CANVAS) / px).floor() as i32).max(0);
+    let x1 = (((max_x + HALF_CANVAS) / px).ceil() as i32).min(w);
+    let y0 = (((HALF_CANVAS - max_y) / px).floor() as i32).max(0);
+    let y1 = (((HALF_CANVAS - min_y) / px).ceil() as i32).min(h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (sin, cos) = layer.rotation.to_radians().sin_cos();
+    let inv_sx = 1.0 / layer.scale_x;
+    let inv_sy = 1.0 / layer.scale_y;
+    let skew = layer.skew;
+    let du_dx = cos * px;
+    let dv_dx = -sin * px;
+    let dlx_dx = (du_dx - skew * dv_dx) * inv_sx;
+    let dly_dx = dv_dx * inv_sy;
+    let wx0 = -HALF_CANVAS + (x0 as f32 + 0.5) * px;
+    let wy0 = HALF_CANVAS - (y0 as f32 + 0.5) * px;
+    let dx0 = wx0 - layer.x;
+    let width = target.width as usize;
+    for py in y0..y1 {
+        let wy = wy0 - (py - y0) as f32 * px;
+        let dy = wy - layer.y;
+        let u = cos * dx0 + sin * dy;
+        let v = -sin * dx0 + cos * dy;
+        let mut lx = (u - skew * v) * inv_sx;
+        let mut ly = v * inv_sy;
+        let row = py as usize * width;
+        for px_i in x0..x1 {
+            if contains_local(layer.kind, lx, ly) {
+                f(row + px_i as usize);
+            }
+            lx += dlx_dx;
+            ly += dly_dx;
+        }
+    }
+}
+
+/// Removes low-contribution layers while keeping the plain RMSE within a small
+/// tolerance of the original result.
+///
+/// For each round the visible owner (topmost active layer) and the layer right
+/// below it are computed per pixel. The removal cost of a layer is the weighted
+/// error increase on the pixels it owns when they fall back to the layer below
+/// (or to the initial canvas when there is none). Layers whose cost is at most
+/// `ratio` × average layer contribution are pruned in batches; every batch is
+/// verified by replaying the remaining layers and measuring the real RMSE, and
+/// is rolled back (halved) if the tolerance would be exceeded.
+pub(crate) fn compact_layers(
+    target: &TargetCanvas,
+    layers: &[ShapeLayer],
+    ratio: f32,
+    max_rounds: usize,
+) -> (Vec<ShapeLayer>, CompactionStats) {
+    let initial_state = CanvasState::new(target);
+    let initial_energy = initial_state.energy.max(1e-12);
+    let before_state = replay_state(target, layers);
+    let before_rmse = before_state.rmse();
+    let before_count = layers.len();
+    let base_energy = before_state.energy;
+    let max_rmse_after = before_rmse * 1.015 + 1e-4;
+    let avg_gain = ((initial_energy - base_energy).max(0.0)) / before_count.max(1) as f64;
+    let threshold = ratio as f64 * avg_gain.max(initial_energy * 1e-9);
+
+    let mut active = vec![true; layers.len()];
+    let mut best_layers = layers.to_vec();
+    let mut best_rmse = before_rmse;
+    let n_pix = target.len();
+    let mut costs = vec![f64::INFINITY; layers.len()];
+
+    for _round in 0..max_rounds {
+        let active_idx: Vec<usize> = (0..layers.len()).filter(|&i| active[i]).collect();
+        if active_idx.len() <= 2 {
+            break;
+        }
+        // Topmost and second-topmost active layer per pixel.
+        let mut top = vec![u32::MAX; n_pix];
+        let mut second = vec![u32::MAX; n_pix];
+        for &li in active_idx.iter().rev() {
+            for_each_layer_pixel(target, &layers[li], |p| {
+                if top[p] == u32::MAX {
+                    top[p] = li as u32;
+                } else if second[p] == u32::MAX {
+                    second[p] = li as u32;
+                }
+            });
+        }
+        for &li in &active_idx {
+            costs[li] = 0.0;
+        }
+        for p in 0..n_pix {
+            let ti = top[p];
+            if ti == u32::MAX {
+                continue;
+            }
+            let li = ti as usize;
+            let top_color = layers[li].color;
+            let below = if second[p] != u32::MAX {
+                Some(layers[second[p] as usize].color)
+            } else {
+                None
+            };
+            let (cur_err, new_err) = if target.opaque[p] {
+                let t = target.target_rgb[p];
+                let w = target.weight[p] as f64;
+                let dt = [
+                    t[0] - top_color[0] as f32,
+                    t[1] - top_color[1] as f32,
+                    t[2] - top_color[2] as f32,
+                ];
+                let cur = w * (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]) as f64;
+                let new = match below {
+                    Some(c) => {
+                        let dc = [t[0] - c[0] as f32, t[1] - c[1] as f32, t[2] - c[2] as f32];
+                        w * (dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) as f64
+                    }
+                    None => match target.background {
+                        BackgroundMode::Solid(bg) => {
+                            let dc = [t[0] - bg[0] as f32, t[1] - bg[1] as f32, t[2] - bg[2] as f32];
+                            w * (dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) as f64
+                        }
+                        BackgroundMode::Transparent => w * target.target_t2[p] as f64,
+                    },
+                };
+                (cur, new)
+            } else {
+                // Transparent target: painting it costs `weight[p]`; dropping
+                // the last layer over it restores transparency (cost 0).
+                let cur = target.weight[p] as f64;
+                let new = if below.is_some() { target.weight[p] as f64 } else { 0.0 };
+                (cur, new)
+            };
+            costs[li] += new_err - cur_err;
+        }
+
+        if std::env::var_os("FVR_DEBUG_COMPACT").is_some() {
+            let mut sorted: Vec<f64> = costs.iter().copied().filter(|c| c.is_finite()).collect();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let q = |p: f64| sorted.get(((sorted.len() as f64 * p) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            eprintln!(
+                "[compact] round {} active={} threshold={:.3e} min={:.3e} p10={:.3e} median={:.3e} avg_gain={:.3e}",
+                _round, active_idx.len(), threshold, q(0.0), q(0.10), q(0.50), avg_gain
+            );
+        }
+        let mut eligible: Vec<(f64, usize)> = active_idx
+            .iter()
+            .filter(|&&li| costs[li] <= threshold)
+            .map(|&li| (costs[li], li))
+            .collect();
+        if eligible.is_empty() {
+            break;
+        }
+        eligible.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let max_batch = (((active_idx.len() as f32) * 0.30).ceil() as usize).max(1);
+        eligible.truncate(max_batch);
+
+        // Find the largest prefix of low-cost layers whose removal keeps the
+        // real (replayed) RMSE within tolerance; halving search.
+        let mut accepted = false;
+        let mut take = eligible.len();
+        while take > 0 {
+            let mut trial = active.clone();
+            for &(_, li) in eligible.iter().take(take) {
+                trial[li] = false;
+            }
+            let trial_layers: Vec<ShapeLayer> = layers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| trial[*i])
+                .map(|(_, l)| l.clone())
+                .collect();
+            let trial_state = replay_state(target, &trial_layers);
+            let trial_rmse = trial_state.rmse();
+            if trial_rmse <= max_rmse_after {
+                active = trial;
+                best_layers = trial_layers;
+                best_rmse = trial_rmse;
+                accepted = true;
+                break;
+            }
+            take /= 2;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    let stats = CompactionStats {
+        before_count,
+        after_count: best_layers.len(),
+        removed: before_count - best_layers.len(),
+        before_rmse,
+        after_rmse: best_rmse,
+    };
+    (best_layers, stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1206,6 +1509,9 @@ mod tests {
             use_gpu: false,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
+            compact: false,
+            auto_stop: false,
+            structured: false,
         }
     }
 
@@ -1363,5 +1669,94 @@ mod tests {
         let target = TargetCanvas::from_source(&img, config.preset.params().work_res, config.background, 0.0);
         let init = CanvasState::new(&target);
         assert!(out.rmse < init.rmse());
+    }
+
+    fn flat_h_image() -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(160, 96, Rgba([15, 15, 15, 255]));
+        let white = Rgba([250, 250, 250, 255]);
+        for y in 16..80 {
+            for x in 20..44 {
+                img.put_pixel(x, y, white);
+            }
+            for x in 76..100 {
+                img.put_pixel(x, y, white);
+            }
+        }
+        for y in 40..56 {
+            for x in 44..76 {
+                img.put_pixel(x, y, white);
+            }
+        }
+        img
+    }
+
+    fn phase1_config(structured: bool, compact: bool, auto_stop: bool, shapes: usize) -> GenerationConfig {
+        GenerationConfig {
+            shape_count: shapes,
+            seed: 7,
+            preset: QualityPreset::Draft,
+            enabled: ShapeSelection::all(),
+            background: BackgroundMode::Solid([15, 15, 15]),
+            use_gpu: false,
+            edge_emphasis: DEFAULT_EDGE_EMPHASIS,
+            smooth_bias: true,
+            compact,
+            auto_stop,
+            structured,
+        }
+    }
+
+    #[test]
+    fn structured_candidates_improve_quality_per_layer() {
+        let img = flat_h_image();
+        let plain = run(&img, &phase1_config(false, false, false, 200));
+        let smart = run(&img, &phase1_config(true, false, false, 200));
+        assert_eq!(plain.layers.len(), 200);
+        assert_eq!(smart.layers.len(), 200);
+        assert!(
+            smart.rmse < plain.rmse * 0.9,
+            "structured {} should beat plain {} at the same layer count",
+            smart.rmse,
+            plain.rmse
+        );
+    }
+
+    #[test]
+    fn auto_stop_and_compaction_use_fewer_layers_with_similar_quality() {
+        let img = flat_h_image();
+        let full = run(&img, &phase1_config(true, false, false, 600));
+        let smart = run(&img, &phase1_config(true, true, true, 600));
+        assert_eq!(full.layers.len(), 600);
+        assert!(
+            smart.layers.len() < full.layers.len() / 2,
+            "smart used {} of {} layers",
+            smart.layers.len(),
+            full.layers.len()
+        );
+        // On a flat 2-colour logo both values are tiny in absolute terms
+        // (sub-1% of the 0..255 range); the smart run uses far fewer layers.
+        assert!(
+            smart.rmse <= full.rmse * 2.0 + 1.0,
+            "smart rmse {} vs full {}",
+            smart.rmse,
+            full.rmse
+        );
+        assert!(smart.compaction.is_some());
+    }
+
+    #[test]
+    fn compaction_removes_fully_covered_layers() {
+        let img = flat_h_image();
+        let target = TargetCanvas::from_source(&img, 160, BackgroundMode::Solid([15, 15, 15]), 2.5);
+        let layers = vec![
+            // Fully covered by the next layer: zero visible contribution.
+            ShapeLayer::with_size(ShapeKind::Square, 0.0, 0.0, 256.0, 256.0, 0.0, [250, 250, 250]),
+            ShapeLayer::with_size(ShapeKind::Square, 0.0, 0.0, 256.0, 256.0, 0.0, [15, 15, 15]),
+            ShapeLayer::with_size(ShapeKind::Square, -50.0, 0.0, 40.0, 40.0, 0.0, [250, 250, 250]),
+        ];
+        let (compacted, stats) = compact_layers(&target, &layers, 0.10, 12);
+        assert!(stats.removed >= 1, "removed {}", stats.removed);
+        assert_eq!(compacted.len(), layers.len() - stats.removed);
+        assert!((stats.after_rmse - stats.before_rmse).abs() < 1e-3);
     }
 }

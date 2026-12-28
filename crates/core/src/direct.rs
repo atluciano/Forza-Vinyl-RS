@@ -1295,10 +1295,8 @@ mod tests {
         let thumb = fs::read(save.join(format!("{c}.thumb.png"))).unwrap();
         assert_eq!(&thumb[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
-        // Cleanup owned temp + backup.
-        if let Some(parent) = backup.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
+        // Cleanup only this test's own backup folder and temp save.
+        let _ = fs::remove_dir_all(&backup);
         let _ = fs::remove_dir_all(&save);
     }
 
@@ -1380,8 +1378,9 @@ mod tests {
         // Backup exists.
         assert!(report.backup_dir.as_ref().unwrap().join("containers.index").is_file());
 
-        if let Some(parent) = report.backup_dir.as_ref().unwrap().parent() {
-            let _ = fs::remove_dir_all(parent);
+        // Remove only this test's own backup folder (never the shared backups root).
+        if let Some(backup) = report.backup_dir.as_ref() {
+            let _ = fs::remove_dir_all(backup);
         }
         let _ = fs::remove_dir_all(&profile);
         let _ = BackgroundMode::Transparent;

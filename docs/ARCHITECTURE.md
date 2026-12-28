@@ -7,8 +7,11 @@ crates/
     src/shapes.rs            geometria nativa 101-104, transformações inversa/direta, AABB
     src/target.rs            carregamento/ajuste da imagem, TargetCanvas, preview do original
     src/raster.rs            rasterizador com supersampling (preview PNG)
-    src/generator.rs         otimizador ponderado, estado do canvas, scoring CPU, refinamento, resgate
-    src/gpu.rs               backend wgpu (WGSL) para pontuar o lote aleatório (buffers de pesos)
+    src/generator.rs         otimizador ponderado, estado do canvas, scoring CPU, refinamento,
+                             resgate, parada por ganho marginal, compactação (poda + replay)
+    src/structure.rs         propostas estruturadas: paleta, componentes, retângulos exatos,
+                             elipses, triângulos e furos derivados da imagem
+    src/gpu.rs               backend wgpu (WGSL) para pontuar o lote aleatório + estruturado (buffers de pesos)
     src/fls.rs               escritor/leitor/validador de .3so
     src/export.rs            shapes.json, preview PNG
     src/native.rs            encoders nativos: C_group (geração 3), header (v4/v6/v7, WGS) e miniaturas
@@ -35,6 +38,7 @@ crates/
 - O `GpuContext` pode ser criado sozinho (`GpuContext::new_standalone()`, usado no CLI/testes) ou compartilhar `device`/`queue` do `egui-wgpu` (a GUI usa o `RenderState` do eframe; ambos usam wgpu 30).
 - Buffers: `params` (uniform), `candidates`, `targets` (`vec4`: rgb + flag opaco), `states` (`vec4`: rgb + flag pintado), `errors` (`f32`, erro ponderado), `weights` (`f32`: importância em pixels pintáveis ou custo de spill em transparentes), `results`.
 - `@workgroup_size(64)`, **1 workgroup por candidato**; cada thread varre o bbox do candidato com passo 64, testa a forma via coordenadas locais (rotação+escala inversas) e acumula `Σw`, `Σw·T`, `Σw·||T||²`, `Σerr`, spill (contagem e custo) e contagem. Redução em memória de workgroup (9 arrays × 64), lane 0 calcula a cor média ponderada, o ganho e grava `ScoreResult`.
+- A cada camada o lote contém candidatos aleatórios + as 48 maiores propostas estruturadas + uma janela rotativa de 48 sobre o restante do pool (`structure.rs`). O pool é calculado uma vez por geração e é determinístico.
 - Depois de aplicar a forma no CPU, só a região tocada (`x0..x1`, `y0..y1`) é reenviada linha a linha para `states`/`errors` (`sync_region`).
 - Qualquer erro de GPU (sem adaptador, falha de shader, mapeamento) desliga o backend GPU e o restante da geração continua no CPU; o motivo aparece em `backend_used`/`gpu_error` e na UI.
 - O resultado GPU é comparado com o CPU em teste (`gpu_scores_match_cpu_scores`): cobertura/spill idênticos, ganho dentro de 0,2%, cor ±1.
@@ -55,5 +59,5 @@ crates/
 
 ## Testes
 
-- `cargo test -p forza-vinyl-core` — 41 testes: geometria das primitivas, transformações, alvo/preview (pesos de borda, spill por alpha), rasterização, gerador (CPU, determinismo, cancelamento, transparência, resgate sem parada prematura em logo/texto), `.3so` (gzip/JSON/BGRA/ordem), GPU (comparação CPU×GPU com pesos e geração GPU; pulados se não houver adaptador), encoders nativos (`C_group` geração 3 com primeiro registro bare, headers v4/v6/v7/WGS, miniaturas) e exportação direta (FH5 Steam em pasta temporária com backup, append WGS em índice sintético, recusa de save inválido).
+- `cargo test -p forza-vinyl-core` — 46 testes: geometria das primitivas, transformações, alvo/preview (pesos de borda, spill por alpha), rasterização, gerador (CPU, determinismo, cancelamento, transparência, resgate sem parada prematura em logo/texto), `.3so` (gzip/JSON/BGRA/ordem), GPU (comparação CPU×GPU com pesos e geração GPU; pulados se não houver adaptador), encoders nativos (`C_group` geração 3 com primeiro registro bare, headers v4/v6/v7/WGS, miniaturas) e exportação direta (FH5 Steam em pasta temporária com backup, append WGS em índice sintético, recusa de save inválido).
 - Testes de integração em `crates/core/tests/` gravam `.3so` em pasta temporária e validam o documento.

@@ -14,11 +14,12 @@ pub mod model;
 pub mod native;
 pub mod raster;
 pub mod shapes;
+pub mod structure;
 pub mod target;
 
 pub use generator::{
-    generate, BackendPreference, GenerationConfig, GenerationOutcome, Progress, QualityPreset,
-    ShapeSelection, DEFAULT_SPILL_COST, MAX_SHAPES,
+    generate, BackendPreference, CompactionStats, GenerationConfig, GenerationOutcome, Progress,
+    QualityPreset, ShapeSelection, DEFAULT_SPILL_COST, MAX_SHAPES,
 };
 pub use target::DEFAULT_EDGE_EMPHASIS;
 pub use model::{
