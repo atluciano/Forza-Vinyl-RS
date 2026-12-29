@@ -33,6 +33,7 @@ enum PresetArg {
     Draft,
     Balanced,
     High,
+    Ultra,
 }
 
 impl From<PresetArg> for QualityPreset {
@@ -41,6 +42,7 @@ impl From<PresetArg> for QualityPreset {
             PresetArg::Draft => QualityPreset::Draft,
             PresetArg::Balanced => QualityPreset::Balanced,
             PresetArg::High => QualityPreset::High,
+            PresetArg::Ultra => QualityPreset::Ultra,
         }
     }
 }

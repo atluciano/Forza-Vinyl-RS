@@ -2,7 +2,7 @@
 
 Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em um **grupo de vinis do Forza**, geometrizado com formas nativas do jogo (Square, Circle, Triangle, Right triangle) e **exportado direto para o save local** (FH4/FH5/FH6, Steam ou Xbox app) ou no formato **`.3so` do [ForzaLiveryStudio](https://github.com/Arstz/ForzaLiveryStudio)** — sem injetar nada na memória do jogo.
 
-> Inspirado no [forza-painter](https://github.com/forza-painter/forza-painter) (MIT) na parte de geometrização, mas usando o método offline do ForzaLiveryStudio (FLS): o app gera os blobs nativos (`C_group`, `header`, miniatura) e grava um container novo no save com backup automático; o `.3so` + FLS continua disponível como alternativa. Nenhum processo do jogo é aberto, lido ou modificado.
+> O app gera os blobs nativos (`C_group`, `header`, miniatura) e grava um container novo no save com backup automático; o `.3so` + FLS continua disponível como alternativa. Nenhum processo do jogo é aberto, lido ou modificado.
 
 ![status](https://img.shields.io/badge/status-MVP%20funcional-orange) ![licença](https://img.shields.io/badge/licen%C3%A7a-AGPL--3.0-blue)
 
@@ -14,7 +14,7 @@ Programa em **Rust** para transformar qualquer imagem (PNG, JPG, WebP, BMP) em u
 
 - **Interface gráfica** (`forza-vinyl-gui`, eframe/egui 0.38) em pt-BR, tema escuro.
 - **Importar imagem** por diálogo, arrastando e soltando na janela ou passando o caminho na linha de comando.
-- **Geometrização** com as 4 primitivas nativas (ids 101-104), orçamento de até 3.000 formas, seed reproduzível e 3 presets (Rascunho 192 px, Equilibrado 384 px, Alta qualidade 512 px de canvas de trabalho).
+- **Geometrização** com as 4 primitivas nativas (ids 101-104), orçamento de até 3.000 formas, seed reproduzível e 4 presets (Rascunho 192 px, Equilibrado 384 px, Alta qualidade 512 px, Ultra 1024 px de canvas de trabalho).
 - **Fase 1 — “inteligente” e econômico em camadas**:
   - **propostas estruturadas** derivadas da própria imagem (paleta → componentes → retângulos exatos, elipses, triângulos e furos) competem com o lote aleatório: um “H” vira 3 Squares em vez de dezenas de círculos;
   - **parada por ganho marginal** e **compactação** pós-geração (poda das camadas de menor contribuição com guarda de RMSE), ambos opcionais na GUI e na CLI;
@@ -90,7 +90,7 @@ Alvos e formatos: FH5 Steam (arquivos soltos `.C_group/.header/.thumb.png`), FH4
 
 **Alternativa — `.3so` + ForzaLiveryStudio:** salve o `.3so` e abra no FLS 2.0.1+; use **Export** (PGS/asset folder no FH6; WGS / add new container no FH5/FH4 apontando para o `containers.index`). O FLS faz lock, backup em `.fls-wgs-backups/` e escrita atômica do índice.
 
-Os dois caminhos evitam totalmente scan/injeção de memória e automação do jogo rodando — o que reduz muito o risco em relação a ferramentas como forza-painter. Ainda assim **não é risco zero**: é uma ferramenta não oficial que mexe em save/arquivos de jogo; use por sua conta e risco, prefira uso pessoal/offline e guarde os backups. Veja também o [aviso do próprio FLS](https://github.com/Arstz/ForzaLiveryStudio).
+Os dois caminhos evitam totalmente scan/injeção de memória e automação do jogo rodando — o que reduz muito o risco. Ainda assim **não é risco zero**: é uma ferramenta não oficial que mexe em save/arquivos de jogo; use por sua conta e risco, prefira uso pessoal/offline e guarde os backups. Veja também o [aviso do próprio FLS](https://github.com/Arstz/ForzaLiveryStudio).
 
 ## CLI
 
@@ -111,7 +111,7 @@ Os dois caminhos evitam totalmente scan/injeção de memória e automação do j
 .\target\release\forza-vinyl-cli.exe gpu-info
 ```
 
-Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--edge-emphasis` (padrão 2.5), `--no-smooth-bias`, `--no-structure`, `--no-compact`, `--no-auto-stop` (A/B e economia de camadas), `--preview-size` (padrão 1024) e `--export-key` (`fh4-steam`, `fh5-steam`, `fh5-xbox`, `fh4-xbox`, `fh6-steam`, `fh6-xbox`).
+Opções de `generate`: `--out`, `--name`, `--shapes` (1–3000), `--seed`, `--preset draft|balanced|high|ultra`, `--background transparent|#rrggbb`, `--only square,circle,triangle,right-triangle`, `--backend auto|cpu|gpu`, `--edge-emphasis` (padrão 2.5), `--no-smooth-bias`, `--no-structure`, `--no-compact`, `--no-auto-stop` (A/B e economia de camadas), `--preview-size` (padrão 1024) e `--export-key` (`fh4-steam`, `fh5-steam`, `fh5-xbox`, `fh4-xbox`, `fh6-steam`, `fh6-xbox`).
 
 Saídas: `<nome>.3so`, `<nome>.3so.json` (cópia legível do JSON do projeto), `<nome>.shapes.json`, `<nome>.preview.png` (transparente), `<nome>.target.png` (original ajustado ao canvas).
 
@@ -172,5 +172,4 @@ docs/     arquitetura, formato e exportação direta
 
 - Licença: **AGPL-3.0-only** (veja `LICENSE`), compatível com o ForzaLiveryStudio.
 - [ForzaLiveryStudio](https://github.com/Arstz/ForzaLiveryStudio) (Arstz, AGPL-3.0): formato `.3so`, documentação de `C_group`/`C_livery`/`WGS`, referência de `shape_geometry.json.gz`, `ProjectJsonVersion = 8`.
-- [forza-painter](https://github.com/forza-painter/forza-painter) (AE, MIT): inspiração de fluxo/fluxo de geometrização; [geometrize-lib](https://samcodes.co.uk/) (Sam Twidale, MIT) e [Primitive](https://github.com/fogleman/primitive) (Michael Fogleman, MIT) como referências do algoritmo.
 - Este projeto não é afiliado à Microsoft, Playground Games, Turn 10 ou ao ForzaLiveryStudio.

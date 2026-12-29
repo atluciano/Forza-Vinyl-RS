@@ -44,16 +44,23 @@ pub enum QualityPreset {
     Draft,
     Balanced,
     High,
+    Ultra,
 }
 
 impl QualityPreset {
-    pub const ALL: [QualityPreset; 3] = [QualityPreset::Draft, QualityPreset::Balanced, QualityPreset::High];
+    pub const ALL: [QualityPreset; 4] = [
+        QualityPreset::Draft,
+        QualityPreset::Balanced,
+        QualityPreset::High,
+        QualityPreset::Ultra,
+    ];
 
     pub fn label_pt(self) -> &'static str {
         match self {
             QualityPreset::Draft => "Rascunho (rápido)",
             QualityPreset::Balanced => "Equilibrado",
             QualityPreset::High => "Alta qualidade (lento)",
+            QualityPreset::Ultra => "Ultra 1024 (muito lento)",
         }
     }
 
@@ -81,6 +88,18 @@ impl QualityPreset {
             },
             QualityPreset::High => PresetParams {
                 work_res: 512,
+                candidates: 260,
+                refine_rounds: 2,
+                refine_trials: 16,
+                gpu_batch: 4096,
+                rescue_rounds: 4,
+                rescue_batch: 448,
+                rescue_trials: 14,
+            },
+            // 1024x1024 working grid: ~4x the pixels of High (roughly 4x slower),
+            // enough to keep full source resolution for ~1000 px wide artwork.
+            QualityPreset::Ultra => PresetParams {
+                work_res: 1024,
                 candidates: 260,
                 refine_rounds: 2,
                 refine_trials: 16,
