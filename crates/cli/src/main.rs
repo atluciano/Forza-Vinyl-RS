@@ -10,7 +10,7 @@ use forza_vinyl_core::fls::write_3so;
 use forza_vinyl_core::model::{BackgroundMode, ShapeKind, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
-use forza_vinyl_core::{generate, GenerationConfig, QualityPreset, ShapeSelection};
+use forza_vinyl_core::{generate, GenerationConfig, GenerationMode, QualityPreset, ShapeSelection};
 
 #[derive(Parser)]
 #[command(name = "forza-vinyl-cli", version, about = "Geometrize an image into a Forza vinyl group (.3so for ForzaLiveryStudio)")]
@@ -45,6 +45,23 @@ impl From<PresetArg> for QualityPreset {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum ModeArg {
+    Iterative,
+    Vectorize,
+    Hybrid,
+}
+
+impl From<ModeArg> for GenerationMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Iterative => GenerationMode::Iterative,
+            ModeArg::Vectorize => GenerationMode::Vectorize,
+            ModeArg::Hybrid => GenerationMode::Hybrid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum ShapeArg {
     Square,
     Circle,
@@ -66,6 +83,9 @@ struct GenerateArgs {
     /// Number of vinyl layers (1-3000)
     #[arg(long, default_value_t = 1500)]
     shapes: usize,
+    /// Deprecated: the optimizer is now 100% deterministic (flag ignored)
+    #[arg(long, hide = true)]
+    seed: Option<u64>,
     /// Quality preset
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     preset: PresetArg,
@@ -75,6 +95,9 @@ struct GenerateArgs {
     /// Restrict primitives, comma separated: square,circle,triangle,right-triangle
     #[arg(long, value_delimiter = ',')]
     only: Option<Vec<ShapeArg>>,
+    /// Generation strategy: iterative, vectorize, or hybrid
+    #[arg(long, value_enum, default_value_t = ModeArg::Iterative)]
+    mode: ModeArg,
     /// How much contours / line art outweigh flat areas (0 disables)
     #[arg(long, default_value_t = 2.5)]
     edge_emphasis: f32,
@@ -185,9 +208,15 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         _ => enabled = ShapeSelection::all(),
     }
 
+    if args.seed.is_some() {
+        println!("Aviso: --seed ignorado (o otimizador agora é 100% determinístico).");
+    }
+
+    let mode: GenerationMode = args.mode.into();
     let preset: QualityPreset = args.preset.into();
     let params = preset.params();
     let config = GenerationConfig {
+        mode,
         shape_count: args.shapes,
         preset,
         enabled,
@@ -200,13 +229,14 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "Imagem: {} ({}x{}) | canvas {}x{} | {} formas | preset {:?} | fundo {:?}",
+        "Imagem: {} ({}x{}) | canvas {}x{} | {} formas | modo {} | preset {:?} | fundo {:?}",
         args.input.display(),
         source.width(),
         source.height(),
         params.work_res,
         params.work_res,
         config.effective_shape_count(),
+        mode.key(),
         preset,
         background
     );
@@ -246,6 +276,7 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let meta = ShapesMeta {
         source_name: args.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
         preset: format!("{preset:?}").to_lowercase(),
+        mode: mode.key().to_string(),
         shape_count_requested: config.effective_shape_count(),
         elapsed_ms: outcome.elapsed_ms,
         rmse: outcome.rmse,

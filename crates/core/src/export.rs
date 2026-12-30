@@ -16,6 +16,7 @@ use crate::raster::render_layers;
 pub struct ShapesMeta {
     pub source_name: String,
     pub preset: String,
+    pub mode: String,
     pub shape_count_requested: usize,
     pub elapsed_ms: u64,
     pub rmse: f32,
@@ -51,6 +52,7 @@ pub fn shapes_json(group: &VinylGroup, meta: &ShapesMeta) -> Value {
         "layer_count": group.layers.len(),
         "source": meta.source_name,
         "preset": meta.preset,
+        "mode": meta.mode,
         "shape_count_requested": meta.shape_count_requested,
         "elapsed_ms": meta.elapsed_ms,
         "rmse": meta.rmse,

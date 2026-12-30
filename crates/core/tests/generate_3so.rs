@@ -10,7 +10,7 @@ use forza_vinyl_core::fls::{decode_3so, encode_3so, write_3so};
 use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::{
-    generate, GenerationConfig, QualityPreset, ShapeSelection,
+    generate, GenerationConfig, GenerationMode, QualityPreset, ShapeSelection,
 };
 use image::{Rgba, RgbaImage};
 
@@ -34,6 +34,7 @@ fn sample_image(w: u32, h: u32) -> RgbaImage {
 
 fn draft_config(background: BackgroundMode, shapes: usize) -> GenerationConfig {
     GenerationConfig {
+        mode: GenerationMode::Iterative,
         shape_count: shapes,
         preset: QualityPreset::Draft,
         enabled: ShapeSelection::all(),
@@ -113,6 +114,7 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
     let meta = ShapesMeta {
         source_name: "sample.png".into(),
         preset: "draft".into(),
+        mode: "iterative".into(),
         shape_count_requested: 36,
         elapsed_ms: outcome.elapsed_ms,
         rmse: outcome.rmse,
@@ -135,4 +137,23 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
     assert!(first.scale_x * first.scale_y > 1.0, "first layer should be a large background shape");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vectorize_and_hybrid_write_valid_3so() {
+    let img = sample_image(96, 96);
+    let cancel = AtomicBool::new(false);
+    for mode in [GenerationMode::Vectorize, GenerationMode::Hybrid] {
+        let mut config = draft_config(BackgroundMode::Transparent, 48);
+        config.mode = mode;
+        let outcome = generate(&img, &config, &cancel, &mut |_| {});
+        assert!(!outcome.layers.is_empty(), "mode {mode:?} produced 0 layers");
+        let group = VinylGroup::new(format!("mode-{}", mode.key()), outcome.layers);
+        let bytes = encode_3so(&group).unwrap();
+        let decoded = decode_3so(&bytes).unwrap();
+        assert_eq!(
+            decoded["root"]["children"].as_array().unwrap().len(),
+            group.layers.len()
+        );
+    }
 }

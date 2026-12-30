@@ -3,7 +3,7 @@
 //! The canonical vertices come from ForzaLiveryStudio's
 //! `assets/vector/shape_geometry.json.gz` (shapes `A_01`..`A_04`, in a native
 //! 128x128 box centred at the origin, y up). The shapes are simple enough to
-//! test analytically, so the rasterizer and the GPU kernel use exact formulas
+//! test analytically, so the rasterizer and scorer use exact formulas
 //! instead of triangle meshes.
 
 use crate::model::{ShapeKind, ShapeLayer, HALF_CANVAS, NATIVE_SIZE};
@@ -47,7 +47,7 @@ pub fn contains_local(kind: ShapeKind, lx: f32, ly: f32) -> bool {
                 && ly <= TRI_TOP
                 && lx.abs() <= (TRI_TOP - ly) * TRI_SIDE_SLOPE
         }
-        ShapeKind::RightTriangle => lx >= -HALF_NATIVE && ly <= HALF_NATIVE && lx + ly <= 0.0,
+        ShapeKind::RightTriangle => lx >= -HALF_NATIVE && ly >= -HALF_NATIVE && lx + ly <= 0.0,
     }
 }
 
@@ -161,7 +161,7 @@ fn contains_triangle(lx: f32, ly: f32) -> bool {
 
 #[inline(always)]
 fn contains_right_triangle(lx: f32, ly: f32) -> bool {
-    lx >= -HALF_NATIVE && ly <= HALF_NATIVE && lx + ly <= 0.0
+    lx >= -HALF_NATIVE && ly >= -HALF_NATIVE && lx + ly <= 0.0
 }
 
 #[inline(always)]
@@ -426,7 +426,7 @@ impl ShapeScanline {
         if !clip_ge_inv(&mut t_min, &mut t_max, lx0, self.inv_a, -HALF_NATIVE) {
             return None;
         }
-        if !clip_le_inv(&mut t_min, &mut t_max, ly0, self.inv_b, HALF_NATIVE) {
+        if !clip_ge_inv(&mut t_min, &mut t_max, ly0, self.inv_b, -HALF_NATIVE) {
             return None;
         }
         if !clip_le_inv(&mut t_min, &mut t_max, lx0 + ly0, self.inv_c, 0.0) {
@@ -557,8 +557,11 @@ mod tests {
     fn right_triangle_local_test() {
         assert!(contains_local(ShapeKind::RightTriangle, -63.0, 63.0));
         assert!(contains_local(ShapeKind::RightTriangle, 0.0, -10.0));
+        assert!(contains_local(ShapeKind::RightTriangle, -64.0, -64.0));
         assert!(!contains_local(ShapeKind::RightTriangle, 10.0, 10.0));
         assert!(!contains_local(ShapeKind::RightTriangle, 0.0, 1.0));
+        assert!(!contains_local(ShapeKind::RightTriangle, 0.0, -65.0));
+        assert!(!contains_local(ShapeKind::RightTriangle, -65.0, 0.0));
     }
 
     #[test]
@@ -667,7 +670,7 @@ mod tests {
                                     .min((lx.abs() - (TRI_TOP - ly) * TRI_SIDE_SLOPE).abs()),
                                 ShapeKind::RightTriangle => (lx + HALF_NATIVE)
                                     .abs()
-                                    .min((ly - HALF_NATIVE).abs())
+                                    .min((ly + HALF_NATIVE).abs())
                                     .min((lx + ly).abs()),
                             };
                             assert!(

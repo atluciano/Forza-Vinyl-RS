@@ -1,24 +1,16 @@
-//! Deterministic discrete geometrizer: rebuilds an image with opaque native
-//! Forza shapes, back-to-front.
+//! Deterministic discrete geometrizer & geometric vectorizer: rebuilds an image
+//! with opaque native Forza shapes, back-to-front.
 //!
-//! Each layer runs a fully deterministic, backend-invariant search:
+//! Supports three deterministic CPU generation modes ([`GenerationMode`]):
 //!
-//! * a multi-scale 2D error pyramid (`proposer.rs`) locates the highest-error
-//!   regions and fits local 2D PCA ellipses/rectangles/triangles to them;
-//! * an AABB-invalidated cache scores structure-aware target primitives
-//!   (`structure.rs`) without re-evaluating unaffected shapes;
-//! * paintable pixels carry an importance weight (contours / line art weigh
-//!   more than flat areas) so the shape budget goes to structure instead of
-//!   mosaicking smooth regions;
-//! * transparent pixels carry a per-pixel spill cost that shrinks near the
-//!   anti-aliased silhouette, so shapes can still refine edges;
-//! * the winning candidate is refined with a deterministic Hooke-Jeeves
-//!   pattern search;
-//! * if no main candidate improves the canvas, a deterministic rescue pass
-//!   targets the highest-error pixels with progressively smaller shapes.
-//!
-//! Both scoring and refinement run deterministically on the CPU (Rayon +
-//! AVX2/FMA) and produce bit-identical layers and RMSE across runs.
+//! * [`GenerationMode::Iterative`]: multi-scale 2D error pyramid (`proposer.rs`)
+//!   + AABB-cached structure-aware primitives (`structure.rs`) + Hooke-Jeeves
+//!   pattern search refinement + deterministic rescue pass.
+//! * [`GenerationMode::Vectorize`]: perceptual OKLab segmentation, containment
+//!   hierarchy, exact primitive fitting (circles, ellipses, OBBs, rounded shapes,
+//!   maximal bars), and `earcutr` triangulation mapped to `RightTriangle` + `skew`.
+//! * [`GenerationMode::Hybrid`]: geometric vectorization as a clean base followed
+//!   by the deterministic iterative optimizer over the residual error.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,6 +29,45 @@ use crate::target::TargetCanvas;
 /// Maximum number of layers accepted by the app / presets (Forza Horizon 6
 /// vinyl group budget).
 pub const MAX_SHAPES: usize = 3000;
+
+/// Generation strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationMode {
+    /// Deterministic discrete optimizer (error pyramid + 2D PCA + pattern search).
+    #[default]
+    Iterative,
+    /// Pure geometric vectorization and primitive decomposition (minimal layers,
+    /// ideal for logos, badges, typography and solid-color artwork).
+    Vectorize,
+    /// Geometric vectorization base followed by deterministic iterative
+    /// refinement over the residual error (ideal for logos with gradients or shadows).
+    Hybrid,
+}
+
+impl GenerationMode {
+    pub const ALL: [GenerationMode; 3] = [
+        GenerationMode::Iterative,
+        GenerationMode::Vectorize,
+        GenerationMode::Hybrid,
+    ];
+
+    pub fn label_pt(self) -> &'static str {
+        match self {
+            GenerationMode::Iterative => "Iterativo",
+            GenerationMode::Vectorize => "Vetorizar",
+            GenerationMode::Hybrid => "Híbrido",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            GenerationMode::Iterative => "iterative",
+            GenerationMode::Vectorize => "vectorize",
+            GenerationMode::Hybrid => "hybrid",
+        }
+    }
+}
 
 /// Generation quality preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +130,7 @@ impl QualityPreset {
     }
 }
 
-/// Numeric parameters derived from a [`QualityPreset`] (identical on CPU and GPU).
+/// Numeric parameters derived from a [`QualityPreset`].
 #[derive(Debug, Clone, Copy)]
 pub struct PresetParams {
     /// Working resolution of the optimizer (square).
@@ -161,7 +192,7 @@ impl ShapeSelection {
         self.square || self.circle || self.triangle || self.right_triangle
     }
 
-    /// Bitmask for the GPU path (bit 0 square, 1 circle, 2 triangle, 3 right triangle).
+    /// Compact bitmask (bit 0 square, 1 circle, 2 triangle, 3 right triangle).
     pub fn mask(&self) -> u32 {
         (self.square as u32) | ((self.circle as u32) << 1) | ((self.triangle as u32) << 2) | ((self.right_triangle as u32) << 3)
     }
@@ -170,6 +201,9 @@ impl ShapeSelection {
 /// User-facing generation settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationConfig {
+    /// Generation strategy (`iterative`, `vectorize` or `hybrid`).
+    #[serde(default)]
+    pub mode: GenerationMode,
     pub shape_count: usize,
     pub preset: QualityPreset,
     pub enabled: ShapeSelection,
@@ -220,6 +254,7 @@ fn default_true() -> bool {
 impl GenerationConfig {
     pub fn new(background: BackgroundMode) -> Self {
         Self {
+            mode: GenerationMode::Iterative,
             shape_count: 1500,
             preset: QualityPreset::Balanced,
             enabled: ShapeSelection::all(),
@@ -427,7 +462,7 @@ struct CachedStructured {
     dirty: bool,
 }
 
-/// Runs the optimizer on `source` and returns the generated layers.
+/// Runs the generator on `source` and returns the generated layers.
 ///
 /// * `cancel` – checked at every layer boundary; partial results are returned.
 /// * `on_progress` – called from the calling thread, throttled to ~15 Hz.
@@ -465,7 +500,104 @@ fn run_generation(
     let initial_energy_raw = state.energy;
     let initial_energy = initial_energy_raw.max(1e-9);
     let mut layers: Vec<ShapeLayer> = Vec::with_capacity(total);
+    let mut cancelled = cancel.load(Ordering::Relaxed);
 
+    // Pure vectorization or Hybrid initial geometric base.
+    if !cancelled && matches!(config.mode, GenerationMode::Vectorize | GenerationMode::Hybrid) {
+        let vec_layers = if config.mode == GenerationMode::Hybrid && total >= 12 {
+            // Reserve at least 1/3 of the layer budget for iterative residual
+            // refinement so complex images do not starve the second pass.
+            let mut vec_cfg = config.clone();
+            vec_cfg.shape_count = ((total * 2) / 3).max(1);
+            crate::vectorizer::vectorize_target(target, &vec_cfg, cancel)
+        } else {
+            crate::vectorizer::vectorize_target(target, config, cancel)
+        };
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+        }
+        for layer in vec_layers {
+            if layers.len() >= total {
+                break;
+            }
+            apply_layer(target, &mut state, &layer);
+            layers.push(layer);
+        }
+
+        // In Hybrid mode, compact redundant vectorized layers before the
+        // iterative pass so freed budget goes into refining the residual.
+        if config.mode == GenerationMode::Hybrid && config.compact && layers.len() >= 12 && !cancelled {
+            let before_rmse = state.rmse();
+            let (compacted, stats) = compact_layers_with_state(
+                target,
+                &layers,
+                initial_energy_raw,
+                state.energy,
+                before_rmse,
+                COMPACTION_RATIO,
+                12,
+            );
+            if stats.removed > 0 {
+                layers = compacted;
+                state = CanvasState::new(target);
+                for layer in &layers {
+                    apply_layer(target, &mut state, layer);
+                }
+            }
+        }
+
+        if !layers.is_empty() {
+            let snapshot = Arc::new(build_snapshot(target, &state));
+            let progress_total = if config.mode == GenerationMode::Vectorize {
+                layers.len()
+            } else {
+                total
+            };
+            on_progress(Progress {
+                done: layers.len(),
+                total: progress_total,
+                rmse: state.rmse(),
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                snapshot,
+                work_res: target.width,
+            });
+        }
+
+        if config.mode == GenerationMode::Vectorize {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let before_rmse = state.rmse();
+            let mut compaction: Option<CompactionStats> = None;
+            if config.compact && layers.len() >= 12 {
+                let (compacted, stats) = compact_layers_with_state(
+                    target,
+                    &layers,
+                    initial_energy_raw,
+                    state.energy,
+                    before_rmse,
+                    COMPACTION_RATIO,
+                    12,
+                );
+                if stats.removed > 0 {
+                    layers = compacted;
+                    compaction = Some(stats);
+                }
+            }
+            let rmse = compaction.as_ref().map(|c| c.after_rmse).unwrap_or(before_rmse);
+            return GenerationOutcome {
+                layers,
+                rmse,
+                elapsed_ms,
+                cancelled,
+                completed: !cancelled,
+                shape_count_requested: total,
+                work_res: target.width,
+                backend_used: "CPU (vetorização)".to_string(),
+                compaction,
+            };
+        }
+    }
+
+    let remaining = total.saturating_sub(layers.len());
     let mut proposer = DeterministicProposer::new(
         target.width as usize,
         target.height as usize,
@@ -477,7 +609,7 @@ fn run_generation(
     // Structure-aware candidates derived from the target image with pixel-space
     // AABB invalidation caching: every layer sees 100% of the pool while only
     // re-scoring entries whose AABB intersects the newly painted region.
-    let mut structured: Vec<CachedStructured> = if config.structured {
+    let mut structured: Vec<CachedStructured> = if config.structured && remaining > 0 {
         crate::structure::build_structured_candidates(target)
             .into_iter()
             .filter(|c| enabled.contains(&c.kind))
@@ -506,7 +638,6 @@ fn run_generation(
         Vec::new()
     };
 
-    let mut cancelled = false;
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
     // Reusable scratch buffers across layers (zero per-layer heap churn).
@@ -518,13 +649,13 @@ fn run_generation(
     let mut mutants: Vec<Candidate> = Vec::with_capacity(12);
     let mut m_scores: Vec<CandidateScore> = Vec::with_capacity(12);
 
-    'layers: for layer_idx in 0..total {
+    'layers: for layer_idx in 0..remaining {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
 
-        // 1) Deterministic multi-scale PCA candidate proposals (identical on CPU and GPU).
+        // 1) Deterministic multi-scale PCA candidate proposals.
         proposer.propose(target, &state, params.hotspots, layer_idx, &mut cands);
         let n_proposed = cands.len();
 
@@ -536,6 +667,7 @@ fn run_generation(
                 cands.push(entry.cand);
             }
         }
+
         score_batch_cpu_into(target, &state, &cands, &mut scores);
 
         // Update cached structured scores for all dirty entries evaluated this layer.
@@ -631,7 +763,7 @@ fn run_generation(
         let applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
         layers.push(layer);
 
-        // 4) Incrementally update the error pyramid, structured AABB cache and GPU buffers.
+        // 4) Incrementally update the error pyramid and structured AABB cache.
         if let Some(bbox) = applied {
             proposer.update_bbox(
                 target,
@@ -671,7 +803,10 @@ fn run_generation(
         // 6) Marginal-gain auto stop: once an accepted layer contributes less
         // than a tiny fraction of the initial energy, further layers are noise.
         let gain = best_score.gain as f64;
-        if config.auto_stop && layers.len() >= 24 && gain < AUTO_STOP_GAIN_RATIO * initial_energy {
+        if config.auto_stop
+            && (config.mode == GenerationMode::Hybrid || layers.len() >= 24)
+            && gain < AUTO_STOP_GAIN_RATIO * initial_energy
+        {
             break;
         }
     }
@@ -701,7 +836,10 @@ fn run_generation(
     }
     let rmse = compaction.as_ref().map(|c| c.after_rmse).unwrap_or(before_rmse);
 
-    let backend_used = "CPU (rayon)".to_string();
+    let backend_used = match config.mode {
+        GenerationMode::Hybrid => "CPU (híbrido: vetorização + rayon)".to_string(),
+        _ => "CPU (rayon)".to_string(),
+    };
 
     GenerationOutcome {
         layers,
@@ -830,6 +968,16 @@ pub(crate) fn score_candidate_cpu(target: &TargetCanvas, state: &CanvasState, c:
     }
 }
 
+/// Applies an arbitrary [`ShapeLayer`] (including `skew`) to the canvas.
+pub(crate) fn apply_layer(
+    target: &TargetCanvas,
+    state: &mut CanvasState,
+    layer: &ShapeLayer,
+) -> Option<(u32, u32, u32, u32)> {
+    let scan = ShapeScanline::from_layer(layer, target.width, target.height, target.px_size)?;
+    apply_scanline(target, state, &scan, layer.color)
+}
+
 /// Applies the candidate to the canvas. Returns the touched pixel rectangle
 /// `(x0, y0, x1, y1)` with exclusive upper bounds, or `None` if nothing changed.
 pub(crate) fn apply_candidate(
@@ -850,6 +998,15 @@ pub(crate) fn apply_candidate(
         target.height,
         target.px_size,
     )?;
+    apply_scanline(target, state, &scan, color)
+}
+
+fn apply_scanline(
+    target: &TargetCanvas,
+    state: &mut CanvasState,
+    scan: &ShapeScanline,
+    color: [u8; 3],
+) -> Option<(u32, u32, u32, u32)> {
 
     let new_rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     let width = target.width as usize;
@@ -1110,15 +1267,7 @@ fn refine_candidate(
 fn replay_state(target: &TargetCanvas, layers: &[ShapeLayer]) -> CanvasState {
     let mut state = CanvasState::new(target);
     for l in layers {
-        let c = Candidate {
-            kind: l.kind,
-            x: l.x,
-            y: l.y,
-            scale_x: l.scale_x,
-            scale_y: l.scale_y,
-            rotation: l.rotation,
-        };
-        apply_candidate(target, &mut state, &c, l.color);
+        apply_layer(target, &mut state, l);
     }
     state
 }
@@ -1543,6 +1692,7 @@ mod tests {
 
     fn draft_config(background: BackgroundMode) -> GenerationConfig {
         GenerationConfig {
+            mode: GenerationMode::Iterative,
             shape_count: 24,
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),
@@ -1733,6 +1883,7 @@ mod tests {
 
     fn phase1_config(structured: bool, compact: bool, auto_stop: bool, shapes: usize) -> GenerationConfig {
         GenerationConfig {
+            mode: GenerationMode::Iterative,
             shape_count: shapes,
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),

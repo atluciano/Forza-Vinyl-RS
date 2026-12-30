@@ -99,7 +99,7 @@ pub struct ShapeLayer {
     pub scale_y: f32,
     /// Counter-clockwise rotation in degrees.
     pub rotation: f32,
-    /// Horizontal shear (kept at 0 by the generator).
+    /// Horizontal shear (`|skew| <= 1.0` in vectorized mode; `0.0` in iterative mode).
     pub skew: f32,
     /// sRGB colour, 0-255 (alpha is always 255 in the vinyl group).
     pub color: [u8; 3],

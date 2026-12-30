@@ -18,7 +18,7 @@
 //!
 //! Candidates carry no colour: the scorer still computes the optimal weighted
 //! mean colour and gain for the current canvas, so structured proposals compete
-//! fairly with the random batch on the GPU/CPU.
+//! fairly with the other proposals on the CPU scorer.
 
 use std::collections::HashSet;
 

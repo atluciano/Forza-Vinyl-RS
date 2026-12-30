@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use forza_vinyl_core::fls::encode_3so;
 use forza_vinyl_core::generator::{
-    generate, GenerationConfig, QualityPreset, ShapeSelection, DEFAULT_EDGE_EMPHASIS,
+    generate, GenerationConfig, GenerationMode, QualityPreset, ShapeSelection,
+    DEFAULT_EDGE_EMPHASIS,
 };
 use forza_vinyl_core::model::{BackgroundMode, ShapeLayer, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
@@ -489,6 +490,7 @@ fn main() {
 
     // 3) Full generation pipelines (CPU only)
     let make_cfg = |preset, shapes, bg, structured, compact| GenerationConfig {
+        mode: GenerationMode::Iterative,
         shape_count: shapes,
         preset,
         enabled: ShapeSelection::all(),

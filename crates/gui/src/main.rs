@@ -28,8 +28,8 @@ use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
 use forza_vinyl_core::{
-    generate, CompactionStats, GenerationConfig, GenerationOutcome, Progress, QualityPreset, ShapeKind, ShapeSelection,
-    DEFAULT_EDGE_EMPHASIS, MAX_SHAPES,
+    generate, CompactionStats, GenerationConfig, GenerationMode, GenerationOutcome, Progress,
+    QualityPreset, ShapeKind, ShapeSelection, DEFAULT_EDGE_EMPHASIS, MAX_SHAPES,
 };
 
 const APP_TITLE: &str = "Forza Vinyl RS";
@@ -194,6 +194,8 @@ struct PersistedSettings {
     #[serde(default)]
     bg_color: Option<[u8; 3]>,
     #[serde(default)]
+    mode: Option<GenerationMode>,
+    #[serde(default)]
     enabled: Option<ShapeSelection>,
     #[serde(default)]
     display_bg: Option<String>,
@@ -214,6 +216,7 @@ struct PersistedSettings {
 }
 
 struct UiConfig {
+    mode: GenerationMode,
     shape_count: usize,
     preset: QualityPreset,
     enabled: ShapeSelection,
@@ -284,6 +287,7 @@ impl ForzaVinylApp {
 
         let persisted = load_persisted_settings();
         let config = UiConfig {
+            mode: persisted.mode.unwrap_or(GenerationMode::Iterative),
             shape_count: persisted.shape_count.unwrap_or(1500).clamp(1, MAX_SHAPES),
             preset: persisted.preset.unwrap_or(QualityPreset::Balanced),
             enabled: persisted.enabled.unwrap_or_else(ShapeSelection::all),
@@ -312,7 +316,10 @@ impl ForzaVinylApp {
             .filter(|key| games.iter().any(|g| &g.key() == key))
             .or_else(|| games.iter().find(|g| g.has_save()).map(|g| g.key()));
 
-        let status = Status::info("Pronto — backend CPU (rayon).");
+        let status = Status::info(format!(
+            "Pronto — motor determinístico em CPU ({} threads).",
+            cpu_thread_count()
+        ));
 
         let mut app = Self {
             source: None,
@@ -354,6 +361,7 @@ impl ForzaVinylApp {
                 BgMode::Solid => "solid".to_string(),
             }),
             bg_color: Some(self.config.bg_color),
+            mode: Some(self.config.mode),
             enabled: Some(self.config.enabled),
             display_bg: Some(self.config.display_bg.key().to_string()),
             display_bg_custom: Some(self.config.display_bg_custom),
@@ -385,6 +393,7 @@ impl ForzaVinylApp {
             enabled = ShapeSelection::all();
         }
         GenerationConfig {
+            mode: self.config.mode,
             shape_count: self.config.shape_count.clamp(1, MAX_SHAPES),
             preset: self.config.preset,
             enabled,
@@ -400,7 +409,8 @@ impl ForzaVinylApp {
     fn config_fingerprint(config: &GenerationConfig) -> u64 {
         let mut h = DefaultHasher::new();
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+            config.mode,
             config.shape_count,
             config.preset,
             config.enabled,
@@ -763,6 +773,7 @@ impl ForzaVinylApp {
         let meta = ShapesMeta {
             source_name: result.source_name.clone(),
             preset: format!("{:?}", result.config.preset).to_lowercase(),
+            mode: result.config.mode.key().to_string(),
             shape_count_requested: result.requested,
             elapsed_ms: result.elapsed_ms,
             rmse: result.rmse,
@@ -988,7 +999,8 @@ impl ForzaVinylApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new("CPU (rayon)").size(12.5).color(OK_GREEN));
+                let label = format!("CPU ({} threads)", cpu_thread_count());
+                ui.label(RichText::new(label).size(12.5).color(OK_GREEN));
             });
         });
     }
@@ -1068,6 +1080,27 @@ impl ForzaVinylApp {
                     // ---------- Geometrização ----------
                     section_title(ui, "GEOMETRIZAÇÃO");
                     ui.add_enabled_ui(!running, |ui| {
+                        // Segmented generation mode selector (Iterativo · Vetorizar · Híbrido).
+                        ui.horizontal(|ui| {
+                            ui.label("Modo");
+                            ui.selectable_value(&mut self.config.mode, GenerationMode::Iterative, "Iterativo");
+                            ui.selectable_value(&mut self.config.mode, GenerationMode::Vectorize, "Vetorizar");
+                            ui.selectable_value(&mut self.config.mode, GenerationMode::Hybrid, "Híbrido");
+                        });
+                        let mode_note = match self.config.mode {
+                            GenerationMode::Iterative => {
+                                "Otimizador determinístico (fotos, gradientes e ilustrações gerais)."
+                            }
+                            GenerationMode::Vectorize => {
+                                "Decomposição geométrica em mínimo de camadas (ideal para logos, brasões e letras)."
+                            }
+                            GenerationMode::Hybrid => {
+                                "Base vetorizada limpa + refinamento iterativo no resíduo (logos com sombras ou gradientes)."
+                            }
+                        };
+                        ui.label(RichText::new(mode_note).weak().size(11.0));
+
+                        ui.add_space(6.0);
                         let params = self.config.preset.params();
                         ui.horizontal(|ui| {
                             ui.label("Qualidade");
@@ -1081,8 +1114,8 @@ impl ForzaVinylApp {
                                 });
                         });
                         let detail = format!(
-                            "Canvas {}x{}  ·  {} candidatos/camada + refinamento ({} x {})",
-                            params.work_res, params.work_res, params.candidates, params.refine_rounds, params.refine_trials
+                            "Canvas {}×{}  ·  busca determinística + refinamento preciso",
+                            params.work_res, params.work_res
                         );
                         ui.label(RichText::new(detail).weak().size(11.5));
 
@@ -1130,7 +1163,7 @@ impl ForzaVinylApp {
                             &mut self.config.smooth_bias,
                             RichText::new("Preferir formas suaves (menos triângulos)").size(12.5),
                         )
-                        .on_hover_text("Dá mais peso a círculos/quadrados na amostragem; triângulos só aparecem quando ajudam de verdade.");
+                        .on_hover_text("Prioriza círculos e quadrados nas propostas; triângulos entram quando realmente reduzem o erro.");
                         ui.checkbox(
                             &mut self.config.structured,
                             RichText::new("Propor formas estruturadas (mais inteligente)").size(12.5),
@@ -1732,6 +1765,10 @@ fn ensure_extension(mut path: PathBuf, ext: &str) -> PathBuf {
 
 fn short_backend(backend: &str) -> &str {
     backend.split(" — ").next().unwrap_or(backend)
+}
+
+fn cpu_thread_count() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
 fn draw_tex(painter: &egui::Painter, tex: &TextureHandle, rect: Rect) {

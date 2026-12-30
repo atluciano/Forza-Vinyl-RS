@@ -17,9 +17,10 @@ pub mod shapes;
 mod simd_score;
 pub mod structure;
 pub mod target;
+pub mod vectorizer;
 
 pub use generator::{
-    generate, CompactionStats, GenerationConfig, GenerationOutcome, Progress,
+    generate, CompactionStats, GenerationConfig, GenerationMode, GenerationOutcome, Progress,
     QualityPreset, ShapeSelection, DEFAULT_SPILL_COST, MAX_SHAPES,
 };
 pub use target::DEFAULT_EDGE_EMPHASIS;
