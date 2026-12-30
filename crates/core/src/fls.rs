@@ -13,12 +13,14 @@
 //! We only write plain shape nodes, which is everything a vinyl group needs.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use serde::ser::{SerializeSeq, Serializer};
+use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -93,11 +95,123 @@ pub fn fls_project_json(group: &VinylGroup) -> Value {
     })
 }
 
+// Typed zero-allocation serialization structs with fields ordered identically
+// to `serde_json::Map` (alphabetical) so `encode_3so` produces byte-identical
+// gzip output without building a `serde_json::Value` tree.
+#[derive(Serialize)]
+struct FlsTransform {
+    rotation: f64,
+    scale_x: f64,
+    scale_y: f64,
+    skew: f64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize)]
+struct FlsVisual {
+    kind: &'static str,
+    shape_id: u16,
+}
+
+#[derive(Serialize)]
+struct FlsShape<'a> {
+    color: [u8; 4],
+    id: &'a str,
+    kind: &'static str,
+    locked: bool,
+    mask: bool,
+    name: &'static str,
+    opacity: f64,
+    transform: FlsTransform,
+    visible: bool,
+    visual: FlsVisual,
+}
+
+struct FlsChildren<'a>(&'a [ShapeLayer]);
+
+impl<'a> Serialize for FlsChildren<'a> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        let mut id_buf = [0u8; 32];
+        for (index, layer) in self.0.iter().enumerate() {
+            let id_str = {
+                let mut cur = std::io::Cursor::new(&mut id_buf[..]);
+                let _ = write!(cur, "fvr_shape_{index:05}");
+                let len = cur.position() as usize;
+                std::str::from_utf8(&id_buf[..len]).unwrap_or("fvr_shape")
+            };
+            let [r, g, b] = layer.color;
+            let shape = FlsShape {
+                color: [b, g, r, 255],
+                id: id_str,
+                kind: "shape",
+                locked: false,
+                mask: false,
+                name: layer.kind.name(),
+                opacity: 1.0,
+                transform: FlsTransform {
+                    rotation: normalize_rotation(layer.rotation) as f64,
+                    scale_x: layer.scale_x as f64,
+                    scale_y: layer.scale_y as f64,
+                    skew: layer.skew as f64,
+                    x: layer.x as f64,
+                    y: layer.y as f64,
+                },
+                visible: true,
+                visual: FlsVisual {
+                    kind: "vector",
+                    shape_id: layer.kind.shape_id(),
+                },
+            };
+            seq.serialize_element(&shape)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct FlsRoot<'a> {
+    children: FlsChildren<'a>,
+}
+
+#[derive(Serialize)]
+struct FlsProject<'a> {
+    color_swatches: [(); 0],
+    format: &'static str,
+    horizontal_guidelines: [(); 0],
+    is_livery: bool,
+    name: &'a str,
+    root: FlsRoot<'a>,
+    source_dec_prefix: &'static str,
+    source_folder: &'static str,
+    source_header: &'static str,
+    version: u32,
+    vertical_guidelines: [(); 0],
+}
+
 /// Encodes the group as a gzip-compressed `.3so` byte stream.
 pub fn encode_3so(group: &VinylGroup) -> Result<Vec<u8>, FlsError> {
-    let json = serde_json::to_vec_pretty(&fls_project_json(group))?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&json)?;
+    let doc = FlsProject {
+        color_swatches: [],
+        format: FLS_PROJECT_FORMAT,
+        horizontal_guidelines: [],
+        is_livery: false,
+        name: &group.name,
+        root: FlsRoot {
+            children: FlsChildren(&group.layers),
+        },
+        source_dec_prefix: "",
+        source_folder: "",
+        source_header: "",
+        version: FLS_PROJECT_VERSION,
+        vertical_guidelines: [],
+    };
+    let out = Vec::with_capacity((group.layers.len() * 64).max(512));
+    let encoder = GzEncoder::new(out, Compression::default());
+    let mut writer = BufWriter::with_capacity(64 * 1024, encoder);
+    serde_json::to_writer_pretty(&mut writer, &doc)?;
+    let encoder = writer.into_inner().map_err(|e| e.into_error())?;
     Ok(encoder.finish()?)
 }
 

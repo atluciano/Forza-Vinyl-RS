@@ -13,6 +13,7 @@ pub mod model;
 pub mod native;
 pub mod raster;
 pub mod shapes;
+mod simd_score;
 pub mod structure;
 pub mod target;
 

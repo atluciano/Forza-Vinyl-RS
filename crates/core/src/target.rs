@@ -44,6 +44,9 @@ pub fn fit_rgba_to_square(src: &RgbaImage, out_size: u32, filter: FilterType) ->
     if sw == 0 || sh == 0 {
         return RgbaImage::from_pixel(out_size, out_size, Rgba([0, 0, 0, 0]));
     }
+    if sw == out_size && sh == out_size {
+        return src.clone();
+    }
     let scale = (out_size as f32 / sw as f32).min(out_size as f32 / sh as f32);
     let tw = ((sw as f32 * scale).round() as u32).clamp(1, out_size);
     let th = ((sh as f32 * scale).round() as u32).clamp(1, out_size);
@@ -100,6 +103,13 @@ pub struct TargetCanvas {
     pub source_size: (u32, u32),
     /// Edge emphasis used to build `weight` (kept for diagnostics/tests).
     pub edge_emphasis: f32,
+    /// Precomputed SoA arrays for branchless & SIMD scoring (0.0 on transparent pixels).
+    pub(crate) soa_w: Vec<f32>,
+    pub(crate) soa_wr: Vec<f32>,
+    pub(crate) soa_wg: Vec<f32>,
+    pub(crate) soa_wb: Vec<f32>,
+    pub(crate) soa_wt2: Vec<f64>,
+    pub(crate) soa_cov: Vec<u8>,
 }
 
 impl TargetCanvas {
@@ -110,114 +120,207 @@ impl TargetCanvas {
     pub fn from_source(src: &RgbaImage, work_res: u32, background: BackgroundMode, edge_emphasis: f32) -> Self {
         let width = work_res.max(16);
         let height = width;
-        let fitted = fit_rgba_to_square(src, width, FilterType::CatmullRom);
+        let fitted_owned;
+        let fitted: &RgbaImage = if src.width() == width && src.height() == height {
+            src
+        } else {
+            fitted_owned = fit_rgba_to_square(src, width, FilterType::CatmullRom);
+            &fitted_owned
+        };
 
         let n = (width * height) as usize;
-        let mut target_rgb = vec![[0.0f32; 3]; n];
-        let mut target_t2 = vec![0.0f32; n];
-        let mut opaque = vec![false; n];
-        let mut alpha_f = vec![0.0f32; n];
-        let mut opaque_count = 0u32;
+        let is_trans = background.is_transparent();
+        let mut target_rgb = Vec::with_capacity(n);
+        let mut target_t2 = Vec::with_capacity(n);
+        let mut lum = Vec::with_capacity(n);
+        let mut opaque;
+        let mut alpha_f;
+        let opaque_count;
 
-        for (i, px) in fitted.pixels().enumerate() {
-            let [r, g, b, a] = px.0;
-            match background {
-                BackgroundMode::Solid(bg) => {
-                    let af = a as f32 / 255.0;
+        let raw = fitted.as_raw();
+        match background {
+            BackgroundMode::Solid(bg) => {
+                let bg0 = bg[0] as f32;
+                let bg1 = bg[1] as f32;
+                let bg2 = bg[2] as f32;
+                const INV_255: f32 = 1.0 / 255.0;
+                for px in raw.chunks_exact(4) {
+                    let af = px[3] as f32 * INV_255;
                     let inv = 1.0 - af;
-                    let rgb = [
-                        r as f32 * af + bg[0] as f32 * inv,
-                        g as f32 * af + bg[1] as f32 * inv,
-                        b as f32 * af + bg[2] as f32 * inv,
-                    ];
-                    target_rgb[i] = rgb;
-                    target_t2[i] = rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2];
-                    opaque[i] = true;
-                    alpha_f[i] = 1.0;
-                    opaque_count += 1;
+                    let r = px[0] as f32 * af + bg0 * inv;
+                    let g = px[1] as f32 * af + bg1 * inv;
+                    let b = px[2] as f32 * af + bg2 * inv;
+                    target_rgb.push([r, g, b]);
+                    target_t2.push(r * r + g * g + b * b);
+                    lum.push(0.299 * r + 0.587 * g + 0.114 * b);
                 }
-                BackgroundMode::Transparent => {
-                    alpha_f[i] = a as f32 / 255.0;
+                opaque = vec![true; n];
+                alpha_f = Vec::new();
+                opaque_count = n as u32;
+            }
+            BackgroundMode::Transparent => {
+                opaque = Vec::with_capacity(n);
+                alpha_f = Vec::with_capacity(n);
+                let mut count = 0u32;
+                for px in raw.chunks_exact(4) {
+                    let a = px[3];
+                    alpha_f.push(a as f32 / 255.0);
                     if a >= ALPHA_CUTOFF {
-                        let rgb = [r as f32, g as f32, b as f32];
-                        target_rgb[i] = rgb;
-                        target_t2[i] = rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2];
-                        opaque[i] = true;
-                        opaque_count += 1;
+                        let r = px[0] as f32;
+                        let g = px[1] as f32;
+                        let b = px[2] as f32;
+                        target_rgb.push([r, g, b]);
+                        target_t2.push(r * r + g * g + b * b);
+                        lum.push(0.299 * r + 0.587 * g + 0.114 * b);
+                        opaque.push(true);
+                        count += 1;
+                    } else {
+                        target_rgb.push([0.0, 0.0, 0.0]);
+                        target_t2.push(0.0);
+                        lum.push(0.0);
+                        opaque.push(false);
                     }
                 }
+                opaque_count = count;
             }
         }
 
         // Sobel edge strength on the luminance of paintable pixels.
-        let mut lum = vec![0.0f32; n];
-        for i in 0..n {
-            if opaque[i] {
-                let c = target_rgb[i];
-                lum[i] = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-            }
-        }
         let w = width as usize;
         let h = height as usize;
         let mut edge = vec![0.0f32; n];
         if w >= 3 && h >= 3 {
-            for y in 1..h - 1 {
-                for x in 1..w - 1 {
-                    let i = y * w + x;
-                    if !opaque[i] {
-                        continue;
+            if !is_trans {
+                for y in 1..h - 1 {
+                    let r_prev = (y - 1) * w;
+                    let r_cur = y * w;
+                    let r_next = (y + 1) * w;
+                    for x in 1..w - 1 {
+                        let tl = lum[r_prev + x - 1];
+                        let t = lum[r_prev + x];
+                        let tr = lum[r_prev + x + 1];
+                        let l = lum[r_cur + x - 1];
+                        let r = lum[r_cur + x + 1];
+                        let bl = lum[r_next + x - 1];
+                        let b = lum[r_next + x];
+                        let br = lum[r_next + x + 1];
+                        let gx = -tl + tr - 2.0 * l + 2.0 * r - bl + br;
+                        let gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
+                        let mag = (gx * gx + gy * gy).sqrt() * 0.25;
+                        edge[r_cur + x] = (mag / 90.0).clamp(0.0, 1.0);
                     }
-                    let tl = lum[(y - 1) * w + x - 1];
-                    let t = lum[(y - 1) * w + x];
-                    let tr = lum[(y - 1) * w + x + 1];
-                    let l = lum[y * w + x - 1];
-                    let r = lum[y * w + x + 1];
-                    let bl = lum[(y + 1) * w + x - 1];
-                    let b = lum[(y + 1) * w + x];
-                    let br = lum[(y + 1) * w + x + 1];
-                    let gx = -tl + tr - 2.0 * l + 2.0 * r - bl + br;
-                    let gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
-                    // Average gradient magnitude per neighbour difference.
-                    let mag = (gx * gx + gy * gy).sqrt() * 0.25;
-                    // ~90 luma units of gradient saturate the weight.
-                    edge[i] = (mag / 90.0).clamp(0.0, 1.0);
+                }
+            } else {
+                for y in 1..h - 1 {
+                    let r_prev = (y - 1) * w;
+                    let r_cur = y * w;
+                    let r_next = (y + 1) * w;
+                    for x in 1..w - 1 {
+                        let i = r_cur + x;
+                        if !opaque[i] {
+                            continue;
+                        }
+                        let tl = lum[r_prev + x - 1];
+                        let t = lum[r_prev + x];
+                        let tr = lum[r_prev + x + 1];
+                        let l = lum[r_cur + x - 1];
+                        let r = lum[r_cur + x + 1];
+                        let bl = lum[r_next + x - 1];
+                        let b = lum[r_next + x];
+                        let br = lum[r_next + x + 1];
+                        let gx = -tl + tr - 2.0 * l + 2.0 * r - bl + br;
+                        let gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
+                        let mag = (gx * gx + gy * gy).sqrt() * 0.25;
+                        edge[i] = (mag / 90.0).clamp(0.0, 1.0);
+                    }
                 }
             }
         }
-        // Dilate edges by one pixel so shapes can sit just next to a contour.
-        let mut edge_d = edge.clone();
+        // Separable 3x3 max dilation (reusing `lum` as horizontal pass scratch):
+        // equivalent to max_{dy,dx in -1..=1} edge[(y+dy)*w + (x+dx)] because
+        // `edge` is 0.0 on the 1px outer border.
+        let mut edge_d = vec![0.0f32; n];
         if w >= 3 && h >= 3 {
+            let tmp = &mut lum;
+            tmp[..w].fill(0.0);
+            tmp[(h - 1) * w..h * w].fill(0.0);
             for y in 1..h - 1 {
+                let row = y * w;
+                tmp[row] = 0.0;
+                tmp[row + w - 1] = 0.0;
                 for x in 1..w - 1 {
-                    let i = y * w + x;
-                    if !opaque[i] {
-                        continue;
+                    let i = row + x;
+                    let m = edge[i - 1].max(edge[i]).max(edge[i + 1]);
+                    tmp[i] = m;
+                }
+            }
+            if !is_trans {
+                for y in 1..h - 1 {
+                    let r_prev = (y - 1) * w;
+                    let r_cur = y * w;
+                    let r_next = (y + 1) * w;
+                    for x in 1..w - 1 {
+                        edge_d[r_cur + x] = tmp[r_prev + x].max(tmp[r_cur + x]).max(tmp[r_next + x]);
                     }
-                    let mut m = edge[i];
-                    for dy in -1i32..=1 {
-                        for dx in -1i32..=1 {
-                            let j = ((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize);
-                            if edge[j] > m {
-                                m = edge[j];
-                            }
+                }
+            } else {
+                for y in 1..h - 1 {
+                    let r_prev = (y - 1) * w;
+                    let r_cur = y * w;
+                    let r_next = (y + 1) * w;
+                    for x in 1..w - 1 {
+                        let i = r_cur + x;
+                        if opaque[i] {
+                            edge_d[i] = tmp[r_prev + x].max(tmp[i]).max(tmp[r_next + x]);
                         }
                     }
-                    edge_d[i] = m;
                 }
             }
         }
 
         let gain = edge_emphasis.max(0.0);
-        let mut weight = vec![0.0f32; n];
-        for i in 0..n {
-            if opaque[i] {
-                weight[i] = 1.0 + gain * edge_d[i];
-            } else {
-                // Spill cost shrinks near the anti-aliased silhouette so shapes
-                // can refine the boundary; fully transparent stays expensive.
-                let a = alpha_f[i].clamp(0.0, 1.0);
-                let k = 1.0 - a;
-                weight[i] = DEFAULT_SPILL_COST * k * k * k;
+        let mut weight = Vec::with_capacity(n);
+        let mut soa_w = Vec::with_capacity(n);
+        let mut soa_wr = Vec::with_capacity(n);
+        let mut soa_wg = Vec::with_capacity(n);
+        let mut soa_wb = Vec::with_capacity(n);
+        let mut soa_wt2 = Vec::with_capacity(n);
+        let is_trans = background.is_transparent();
+        let mut soa_cov = if is_trans { Vec::with_capacity(n) } else { Vec::new() };
+        if !is_trans {
+            for i in 0..n {
+                let w = 1.0 + gain * edge_d[i];
+                let rgb = target_rgb[i];
+                weight.push(w);
+                soa_w.push(w);
+                soa_wr.push(w * rgb[0]);
+                soa_wg.push(w * rgb[1]);
+                soa_wb.push(w * rgb[2]);
+                soa_wt2.push(w as f64 * target_t2[i] as f64);
+            }
+        } else {
+            for i in 0..n {
+                if opaque[i] {
+                    let w = 1.0 + gain * edge_d[i];
+                    let rgb = target_rgb[i];
+                    weight.push(w);
+                    soa_w.push(w);
+                    soa_wr.push(w * rgb[0]);
+                    soa_wg.push(w * rgb[1]);
+                    soa_wb.push(w * rgb[2]);
+                    soa_wt2.push(w as f64 * target_t2[i] as f64);
+                    soa_cov.push(1);
+                } else {
+                    let a = alpha_f[i].clamp(0.0, 1.0);
+                    let k = 1.0 - a;
+                    weight.push(DEFAULT_SPILL_COST * k * k * k);
+                    soa_w.push(0.0);
+                    soa_wr.push(0.0);
+                    soa_wg.push(0.0);
+                    soa_wb.push(0.0);
+                    soa_wt2.push(0.0);
+                    soa_cov.push(0);
+                }
             }
         }
 
@@ -233,6 +336,12 @@ impl TargetCanvas {
             opaque_count,
             source_size: (src.width(), src.height()),
             edge_emphasis: edge_emphasis.max(0.0),
+            soa_w,
+            soa_wr,
+            soa_wg,
+            soa_wb,
+            soa_wt2,
+            soa_cov,
         }
     }
 

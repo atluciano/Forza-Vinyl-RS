@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::target::{DEFAULT_EDGE_EMPHASIS, DEFAULT_SPILL_COST};
 use crate::model::{normalize_rotation, BackgroundMode, ShapeKind, ShapeLayer, HALF_CANVAS, NATIVE_SIZE};
-use crate::shapes::{contains_local, world_aabb};
+use crate::shapes::ShapeScanline;
 use crate::target::TargetCanvas;
 
 /// Maximum number of layers accepted by the app / presets (Forza Horizon 6
@@ -277,19 +277,6 @@ impl Candidate {
             color,
         }
     }
-
-    fn as_layer(self) -> ShapeLayer {
-        ShapeLayer {
-            kind: self.kind,
-            x: self.x,
-            y: self.y,
-            scale_x: self.scale_x,
-            scale_y: self.scale_y,
-            rotation: self.rotation,
-            skew: 0.0,
-            color: [0, 0, 0],
-        }
-    }
 }
 
 /// Result of scoring a candidate against the current canvas.
@@ -327,6 +314,12 @@ pub(crate) struct CanvasState {
     pub painted: Vec<bool>,
     /// Current *weighted* squared error per pixel (optimizer error).
     pub err: Vec<f32>,
+    /// Transparent mode only: `err[i]` on opaque pixels, `0.0` elsewhere.
+    pub err_opaque: Vec<f32>,
+    /// Transparent mode only: `target.weight[i]` on unpainted transparent pixels, `0.0` elsewhere.
+    pub spill_w: Vec<f32>,
+    /// Transparent mode only: `1` on unpainted transparent pixels, `0` elsewhere.
+    pub spill_flag: Vec<u8>,
     /// Sum of `err` over all pixels (weighted).
     pub energy: f64,
     /// Sum of unweighted squared error over paintable pixels (for RMSE display).
@@ -358,6 +351,9 @@ impl CanvasState {
                     canvas: vec![bgf; n],
                     painted: vec![true; n],
                     err,
+                    err_opaque: Vec::new(),
+                    spill_w: Vec::new(),
+                    spill_flag: Vec::new(),
                     energy,
                     plain_energy,
                     opaque_count: n as u32,
@@ -365,20 +361,30 @@ impl CanvasState {
             }
             BackgroundMode::Transparent => {
                 let mut err = vec![0.0f32; n];
+                let mut err_opaque = vec![0.0f32; n];
+                let mut spill_w = vec![0.0f32; n];
+                let mut spill_flag = vec![0u8; n];
                 let mut energy = 0.0f64;
                 let mut plain_energy = 0.0f64;
                 for i in 0..n {
                     if target.opaque[i] {
                         let weighted = target.weight[i] * target.target_t2[i];
                         err[i] = weighted;
+                        err_opaque[i] = weighted;
                         energy += weighted as f64;
                         plain_energy += target.target_t2[i] as f64;
+                    } else {
+                        spill_w[i] = target.weight[i];
+                        spill_flag[i] = 1;
                     }
                 }
                 Self {
                     canvas: vec![[0.0; 3]; n],
                     painted: vec![false; n],
                     err,
+                    err_opaque,
+                    spill_w,
+                    spill_flag,
                     energy,
                     plain_energy,
                     opaque_count: target.opaque_count,
@@ -461,7 +467,8 @@ fn run_generation(
     }
 
     let mut state = CanvasState::new(target);
-    let initial_energy = state.energy.max(1e-9);
+    let initial_energy_raw = state.energy;
+    let initial_energy = initial_energy_raw.max(1e-9);
     let mut layers: Vec<ShapeLayer> = Vec::with_capacity(total);
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut sampler = Sampler::new(target, enabled.clone(), config.smooth_bias);
@@ -479,19 +486,30 @@ fn run_generation(
     let mut cancelled = false;
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
+    // Reusable scratch buffers across layers (zero per-layer heap churn).
+    let max_batch = (params.candidates as usize) + 97;
+    let mut cands: Vec<Candidate> = Vec::with_capacity(max_batch);
+    let mut scores: Vec<CandidateScore> = Vec::with_capacity(max_batch);
+    let mut rcands: Vec<Candidate> = Vec::with_capacity(params.rescue_batch as usize);
+    let mut rscores: Vec<CandidateScore> = Vec::with_capacity(params.rescue_batch as usize);
+    let mut mutants: Vec<Candidate> = Vec::with_capacity(params.refine_trials.max(params.rescue_trials) as usize);
+    let mut m_scores: Vec<CandidateScore> = Vec::with_capacity(params.refine_trials.max(params.rescue_trials) as usize);
+
+    sampler.rebuild_all(&state);
+
     'layers: for layer_idx in 0..total {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
 
-        sampler.rebuild(&state);
-
         // 1) Random candidate batch (scored in parallel on the CPU).
         let batch_n = params.candidates.max(1) as usize;
-        let mut cands: Vec<Candidate> = (0..batch_n)
-            .map(|_| sampler.random_candidate(&mut rng, layer_idx, total))
-            .collect();
+        let layer_params = sampler.layer_params(layer_idx, total);
+        cands.clear();
+        for _ in 0..batch_n {
+            cands.push(sampler.random_candidate(&mut rng, layer_params));
+        }
         if layer_idx == 0 && !target.background.is_transparent() {
             // Deterministic full-canvas seed for solid backgrounds (only using
             // an enabled primitive: square if possible, otherwise circle).
@@ -529,7 +547,7 @@ fn run_generation(
             }
         }
 
-        let scores: Vec<CandidateScore> = score_batch_cpu(target, &state, &cands);
+        score_batch_cpu_into(target, &state, &cands, &mut scores);
 
         let mut best: Option<(Candidate, CandidateScore)> = best_index(&scores).map(|i| (cands[i], scores[i]));
         if let Some((cand, score)) = best {
@@ -545,6 +563,8 @@ fn run_generation(
                     score,
                     params.refine_rounds,
                     params.refine_trials,
+                    &mut mutants,
+                    &mut m_scores,
                 );
                 best = Some((rc, rs));
             }
@@ -557,10 +577,11 @@ fn run_generation(
             let caps = [22.0f32, 11.0, 5.5, 2.8, 1.8];
             for attempt in 0..params.rescue_rounds.max(1) {
                 let r_cap = caps[(attempt as usize).min(caps.len() - 1)];
-                let rcands: Vec<Candidate> = (0..params.rescue_batch.max(1) as usize)
-                    .map(|_| sampler.rescue_candidate(&mut rng, r_cap))
-                    .collect();
-                let rscores = score_batch_cpu(target, &state, &rcands);
+                rcands.clear();
+                for _ in 0..params.rescue_batch.max(1) as usize {
+                    rcands.push(sampler.rescue_candidate(&mut rng, r_cap));
+                }
+                score_batch_cpu_into(target, &state, &rcands, &mut rscores);
                 if let Some(bi) = best_index(&rscores) {
                     let (rc, rs) = refine_candidate(
                         &mut rng,
@@ -570,6 +591,8 @@ fn run_generation(
                         rscores[bi],
                         1,
                         params.rescue_trials,
+                        &mut mutants,
+                        &mut m_scores,
                     );
                     best = Some((rc, rs));
                     break;
@@ -582,9 +605,9 @@ fn run_generation(
         if best.is_none() {
             let micro = sampler.micro_candidates(&state, 8);
             if !micro.is_empty() {
-                let mscores = score_batch_cpu(target, &state, &micro);
-                if let Some(bi) = best_index(&mscores) {
-                    best = Some((micro[bi], mscores[bi]));
+                score_batch_cpu_into(target, &state, &micro, &mut rscores);
+                if let Some(bi) = best_index(&rscores) {
+                    best = Some((micro[bi], rscores[bi]));
                 }
             }
         }
@@ -605,10 +628,15 @@ fn run_generation(
             skew: 0.0,
             color: best_score.color,
         };
-        let _applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
+        let applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
         layers.push(layer);
 
-        // 4) Throttled progress report.
+        // 4) Keep the sampler in sync (only the touched region).
+        if let Some(bbox) = applied {
+            sampler.update_rows(&state, bbox.1 as usize, bbox.3 as usize);
+        }
+
+        // 5) Throttled progress report.
         let done = layers.len();
         let now = Instant::now();
         if done == 1 || done == total || now.duration_since(last_report).as_millis() >= 60 {
@@ -641,7 +669,15 @@ fn run_generation(
     let mut compaction: Option<CompactionStats> = None;
     let mut layers = layers;
     if config.compact && layers.len() >= 12 {
-        let (compacted, stats) = compact_layers(target, &layers, COMPACTION_RATIO, 12);
+        let (compacted, stats) = compact_layers_with_state(
+            target,
+            &layers,
+            initial_energy_raw,
+            state.energy,
+            before_rmse,
+            COMPACTION_RATIO,
+            12,
+        );
         if stats.removed > 0 {
             layers = compacted;
             compaction = Some(stats);
@@ -664,8 +700,29 @@ fn run_generation(
     }
 }
 
-fn score_batch_cpu(target: &TargetCanvas, state: &CanvasState, cands: &[Candidate]) -> Vec<CandidateScore> {
-    cands.par_iter().map(|c| score_candidate_cpu(target, state, c)).collect()
+fn score_batch_cpu_into(
+    target: &TargetCanvas,
+    state: &CanvasState,
+    cands: &[Candidate],
+    scores: &mut Vec<CandidateScore>,
+) {
+    scores.resize(cands.len(), CandidateScore::default());
+    cands
+        .par_iter()
+        .zip(scores.par_iter_mut())
+        .for_each(|(c, out)| {
+            *out = score_candidate_cpu(target, state, c);
+        });
+}
+
+fn score_batch_cpu_serial_into(
+    target: &TargetCanvas,
+    state: &CanvasState,
+    cands: &[Candidate],
+    scores: &mut Vec<CandidateScore>,
+) {
+    scores.clear();
+    scores.extend(cands.iter().map(|c| score_candidate_cpu(target, state, c)));
 }
 
 /// Index of the best positive-gain candidate (ties keep the earliest one).
@@ -692,86 +749,58 @@ fn best_index(scores: &[CandidateScore]) -> Option<usize> {
 /// * `gain = Σ weighted_err − after − Σ spill_cost` over unpainted transparent
 ///   pixels inside the mask.
 pub(crate) fn score_candidate_cpu(target: &TargetCanvas, state: &CanvasState, c: &Candidate) -> CandidateScore {
-    if c.scale_x <= 0.0 || c.scale_y <= 0.0 || !c.scale_x.is_finite() || !c.scale_y.is_finite() {
+    let Some(scan) = ShapeScanline::new(
+        c.kind,
+        c.x,
+        c.y,
+        c.scale_x,
+        c.scale_y,
+        c.rotation,
+        0.0,
+        target.width,
+        target.height,
+        target.px_size,
+    ) else {
         return CandidateScore::invalid(0);
-    }
+    };
 
-    let layer = c.as_layer();
-    let (min_x, min_y, max_x, max_y) = world_aabb(&layer);
-    let px = target.px_size;
-    let w = target.width as i32;
-    let h = target.height as i32;
-    let x0 = (((min_x + HALF_CANVAS) / px).floor() as i32).max(0);
-    let x1 = (((max_x + HALF_CANVAS) / px).ceil() as i32).min(w);
-    let y0 = (((HALF_CANVAS - max_y) / px).floor() as i32).max(0);
-    let y1 = (((HALF_CANVAS - min_y) / px).ceil() as i32).min(h);
-    if x0 >= x1 || y0 >= y1 {
-        return CandidateScore::invalid(0);
-    }
-
-    let (sin, cos) = c.rotation.to_radians().sin_cos();
-    let inv_sx = 1.0 / c.scale_x;
-    let inv_sy = 1.0 / c.scale_y;
-
-    let wx0 = -HALF_CANVAS + (x0 as f32 + 0.5) * px;
-    let wy0 = HALF_CANVAS - (y0 as f32 + 0.5) * px;
-    let dx0 = wx0 - c.x;
-
-    // Local coordinates advance linearly with x inside a row (skew is 0 here).
-    let dlx_dx = cos * px * inv_sx;
-    let dly_dx = -sin * px * inv_sy;
-
-    let mut sw = 0.0f64;
-    let mut sw_r = 0.0f64;
-    let mut sw_g = 0.0f64;
-    let mut sw_b = 0.0f64;
-    let mut sw_t2 = 0.0f64;
-    let mut werr = 0.0f64;
-    let mut spill_cost = 0.0f64;
-    let mut spill = 0u32;
-    let mut covered = 0u32;
-
-    let kind = c.kind;
     let width = target.width as usize;
+    let sums = if !target.background.is_transparent() {
+        crate::simd_score::accumulate_solid(
+            &scan,
+            width,
+            &target.soa_w,
+            &target.soa_wr,
+            &target.soa_wg,
+            &target.soa_wb,
+            &target.soa_wt2,
+            &state.err,
+        )
+    } else {
+        crate::simd_score::accumulate_transparent(
+            &scan,
+            width,
+            &target.soa_w,
+            &target.soa_wr,
+            &target.soa_wg,
+            &target.soa_wb,
+            &target.soa_wt2,
+            &state.err_opaque,
+            &state.spill_w,
+            &target.soa_cov,
+            &state.spill_flag,
+        )
+    };
 
-    for py in y0..y1 {
-        let wy = wy0 - (py - y0) as f32 * px;
-        let dy = wy - c.y;
-        let mut lx = (cos * dx0 + sin * dy) * inv_sx;
-        let mut ly = (-sin * dx0 + cos * dy) * inv_sy;
-        let row = py as usize * width;
-        for px_i in x0..x1 {
-            if contains_local(kind, lx, ly) {
-                let i = row + px_i as usize;
-                if target.opaque[i] {
-                    let w = target.weight[i] as f64;
-                    let t = target.target_rgb[i];
-                    sw += w;
-                    sw_r += w * t[0] as f64;
-                    sw_g += w * t[1] as f64;
-                    sw_b += w * t[2] as f64;
-                    sw_t2 += w * target.target_t2[i] as f64;
-                    werr += state.err[i] as f64;
-                    covered += 1;
-                } else if !state.painted[i] {
-                    spill_cost += target.weight[i] as f64;
-                    spill += 1;
-                }
-            }
-            lx += dlx_dx;
-            ly += dly_dx;
-        }
+    if sums.covered == 0 || sums.sw <= 0.0 {
+        return CandidateScore::invalid(sums.spill);
     }
 
-    if covered == 0 || sw <= 0.0 {
-        return CandidateScore::invalid(spill);
-    }
-
-    let mean_r = sw_r / sw;
-    let mean_g = sw_g / sw;
-    let mean_b = sw_b / sw;
-    let after = sw_t2 - (sw_r * sw_r + sw_g * sw_g + sw_b * sw_b) / sw;
-    let gain = werr - after - spill_cost;
+    let mean_r = sums.sw_r / sums.sw;
+    let mean_g = sums.sw_g / sums.sw;
+    let mean_b = sums.sw_b / sums.sw;
+    let after = sums.sw_t2 - (sums.sw_r * sums.sw_r + sums.sw_g * sums.sw_g + sums.sw_b * sums.sw_b) / sums.sw;
+    let gain = sums.werr - after - sums.spill_cost;
     CandidateScore {
         gain: gain as f32,
         color: [
@@ -780,8 +809,8 @@ pub(crate) fn score_candidate_cpu(target: &TargetCanvas, state: &CanvasState, c:
             mean_b.round().clamp(0.0, 255.0) as u8,
         ],
         mean: [mean_r as f32, mean_g as f32, mean_b as f32],
-        covered,
-        spill,
+        covered: sums.covered,
+        spill: sums.spill,
     }
 }
 
@@ -793,53 +822,82 @@ pub(crate) fn apply_candidate(
     c: &Candidate,
     color: [u8; 3],
 ) -> Option<(u32, u32, u32, u32)> {
-    if c.scale_x <= 0.0 || c.scale_y <= 0.0 || !c.scale_x.is_finite() || !c.scale_y.is_finite() {
-        return None;
-    }
-    let layer = c.as_layer();
-    let (min_x, min_y, max_x, max_y) = world_aabb(&layer);
-    let px = target.px_size;
-    let w = target.width as i32;
-    let h = target.height as i32;
-    let x0 = (((min_x + HALF_CANVAS) / px).floor() as i32).max(0);
-    let x1 = (((max_x + HALF_CANVAS) / px).ceil() as i32).min(w);
-    let y0 = (((HALF_CANVAS - max_y) / px).floor() as i32).max(0);
-    let y1 = (((HALF_CANVAS - min_y) / px).ceil() as i32).min(h);
-    if x0 >= x1 || y0 >= y1 {
-        return None;
-    }
-
-    let (sin, cos) = c.rotation.to_radians().sin_cos();
-    let inv_sx = 1.0 / c.scale_x;
-    let inv_sy = 1.0 / c.scale_y;
-    let dlx_dx = cos * px * inv_sx;
-    let dly_dx = -sin * px * inv_sy;
-    let wx0 = -HALF_CANVAS + (x0 as f32 + 0.5) * px;
-    let wy0 = HALF_CANVAS - (y0 as f32 + 0.5) * px;
+    let scan = ShapeScanline::new(
+        c.kind,
+        c.x,
+        c.y,
+        c.scale_x,
+        c.scale_y,
+        c.rotation,
+        0.0,
+        target.width,
+        target.height,
+        target.px_size,
+    )?;
 
     let new_rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     let width = target.width as usize;
-    let kind = c.kind;
 
-    let mut touched: Option<(u32, u32, u32, u32)> = None;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
     let mut energy = state.energy;
     let mut plain_energy = state.plain_energy;
 
-    for py in y0..y1 {
-        let wy = wy0 - (py - y0) as f32 * px;
-        let dy = wy - c.y;
-        let mut lx = (cos * (wx0 - c.x) + sin * dy) * inv_sx;
-        let mut ly = (-sin * (wx0 - c.x) + cos * dy) * inv_sy;
-        let row = py as usize * width;
-        for px_i in x0..x1 {
-            if contains_local(kind, lx, ly) {
-                let i = row + px_i as usize;
+    if !target.background.is_transparent() {
+        let target_rgb = target.target_rgb.as_slice();
+        let weight = target.weight.as_slice();
+        let canvas = state.canvas.as_mut_slice();
+        let err = state.err.as_mut_slice();
+        for py in scan.y0..scan.y1 {
+            let Some((ix0, ix1)) = scan.row_span(py) else {
+                continue;
+            };
+            let start = py * width + ix0;
+            let end = py * width + ix1;
+            for i in start..end {
+                let t = target_rgb[i];
+                let old_c = canvas[i];
+                let odr = t[0] - old_c[0];
+                let odg = t[1] - old_c[1];
+                let odb = t[2] - old_c[2];
+                let old_plain = odr * odr + odg * odg + odb * odb;
+                let dr = t[0] - new_rgb[0];
+                let dg = t[1] - new_rgb[1];
+                let db = t[2] - new_rgb[2];
+                let new_plain = dr * dr + dg * dg + db * db;
+                let new_err = weight[i] * new_plain;
+                let old_err = err[i] as f64;
+                canvas[i] = new_rgb;
+                err[i] = new_err;
+                energy += new_err as f64 - old_err;
+                plain_energy += new_plain as f64 - old_plain as f64;
+            }
+            let uy = py as u32;
+            min_x = min_x.min(ix0 as u32);
+            min_y = min_y.min(uy);
+            max_x = max_x.max(ix1 as u32);
+            max_y = max_y.max(uy + 1);
+        }
+    } else {
+        for py in scan.y0..scan.y1 {
+            let Some((ix0, ix1)) = scan.row_span(py) else {
+                continue;
+            };
+            let row = py * width;
+            let mut row_min_x = usize::MAX;
+            let mut row_max_x = 0usize;
+            for px_i in ix0..ix1 {
+                let i = row + px_i;
                 let old_err = state.err[i] as f64;
-                let changed;
                 if target.opaque[i] {
                     let t = target.target_rgb[i];
                     let old_c = state.canvas[i];
-                    let old_plain = (t[0] - old_c[0]).powi(2) + (t[1] - old_c[1]).powi(2) + (t[2] - old_c[2]).powi(2);
+                    let odr = t[0] - old_c[0];
+                    let odg = t[1] - old_c[1];
+                    let odb = t[2] - old_c[2];
+                    let old_plain = odr * odr + odg * odg + odb * odb;
                     let dr = t[0] - new_rgb[0];
                     let dg = t[1] - new_rgb[1];
                     let db = t[2] - new_rgb[2];
@@ -847,35 +905,43 @@ pub(crate) fn apply_candidate(
                     let new_err = target.weight[i] * new_plain;
                     state.canvas[i] = new_rgb;
                     state.err[i] = new_err;
+                    state.err_opaque[i] = new_err;
                     energy += new_err as f64 - old_err;
                     plain_energy += new_plain as f64 - old_plain as f64;
-                    changed = true;
+                    if row_min_x == usize::MAX {
+                        row_min_x = px_i;
+                    }
+                    row_max_x = px_i + 1;
                 } else if !state.painted[i] {
                     state.painted[i] = true;
                     state.canvas[i] = new_rgb;
                     let new_err = target.weight[i];
                     state.err[i] = new_err;
+                    state.spill_w[i] = 0.0;
+                    state.spill_flag[i] = 0;
                     energy += new_err as f64 - old_err;
-                    changed = true;
-                } else {
-                    changed = false;
-                }
-                if changed {
-                    let ux = px_i as u32;
-                    let uy = py as u32;
-                    touched = Some(match touched {
-                        None => (ux, uy, ux + 1, uy + 1),
-                        Some((a, b, c2, d)) => (a.min(ux), b.min(uy), c2.max(ux + 1), d.max(uy + 1)),
-                    });
+                    if row_min_x == usize::MAX {
+                        row_min_x = px_i;
+                    }
+                    row_max_x = px_i + 1;
                 }
             }
-            lx += dlx_dx;
-            ly += dly_dx;
+            if row_min_x < row_max_x {
+                let uy = py as u32;
+                min_x = min_x.min(row_min_x as u32);
+                min_y = min_y.min(uy);
+                max_x = max_x.max(row_max_x as u32);
+                max_y = max_y.max(uy + 1);
+            }
         }
     }
     state.energy = energy;
     state.plain_energy = plain_energy;
-    touched
+    if min_x < max_x {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
 }
 
 /// Live preview snapshot from the optimizer state (RGBA8, straight alpha).
@@ -895,7 +961,12 @@ pub(crate) fn build_snapshot(target: &TargetCanvas, state: &CanvasState) -> Vec<
     out
 }
 
-/// Local refinement around a promising candidate (CPU, parallel mutations).
+/// Minimum estimated pixel evaluations across a refinement round before
+/// dispatching to Rayon (avoids thread wakeup/barrier overhead on small shapes).
+const REFINE_PAR_PIXEL_THRESHOLD: f32 = 131_072.0;
+
+/// Local refinement around a promising candidate (adaptive CPU serial/parallel).
+#[allow(clippy::too_many_arguments)]
 fn refine_candidate(
     rng: &mut ChaCha8Rng,
     target: &TargetCanvas,
@@ -904,18 +975,30 @@ fn refine_candidate(
     base_score: CandidateScore,
     rounds: u32,
     trials: u32,
+    mutants: &mut Vec<Candidate>,
+    m_scores: &mut Vec<CandidateScore>,
 ) -> (Candidate, CandidateScore) {
     let mut best_cand = base;
     let mut best_score = base_score;
-    for round in 0..rounds.max(1) {
-        let mutants: Vec<Candidate> = (0..trials.max(1))
-            .map(|_| mutate_candidate(rng, &best_cand, round, rounds.max(1), target.px_size))
-            .collect();
-        let m_scores: Vec<CandidateScore> = mutants
-            .par_iter()
-            .map(|c| score_candidate_cpu(target, state, c))
-            .collect();
-        if let Some(mi) = best_index(&m_scores) {
+    let rounds_n = rounds.max(1);
+    let trials_n = trials.max(1) as usize;
+    let inv_px = 1.0 / target.px_size;
+    let max_w = target.width as f32;
+    let max_h = target.height as f32;
+    for round in 0..rounds_n {
+        mutants.clear();
+        for _ in 0..trials_n {
+            mutants.push(mutate_candidate(rng, &best_cand, round, rounds_n, target.px_size));
+        }
+        let est_w = (best_cand.scale_x * NATIVE_SIZE * inv_px).min(max_w);
+        let est_h = (best_cand.scale_y * NATIVE_SIZE * inv_px).min(max_h);
+        let est_work = est_w * est_h * trials_n as f32;
+        if est_work < REFINE_PAR_PIXEL_THRESHOLD {
+            score_batch_cpu_serial_into(target, state, mutants, m_scores);
+        } else {
+            score_batch_cpu_into(target, state, mutants, m_scores);
+        }
+        if let Some(mi) = best_index(m_scores) {
             if m_scores[mi].gain > best_score.gain + 1e-3 {
                 best_cand = mutants[mi];
                 best_score = m_scores[mi];
@@ -925,103 +1008,198 @@ fn refine_candidate(
     (best_cand, best_score)
 }
 
-/// Candidate sampler with weighted pixel selection.
+/// Per-layer hoisted sampling parameters.
+#[derive(Clone, Copy)]
+struct LayerSampleParams {
+    ln_ramp_diff: f32,
+}
+
+/// Candidate sampler with hierarchical 2-level weighted pixel selection.
 struct Sampler<'a> {
     target: &'a TargetCanvas,
     enabled: Vec<ShapeKind>,
-    weights: [f32; 4],
-    cum_err: Vec<f64>,
+    kind_weights: [(ShapeKind, f32); 4],
+    kind_count: usize,
+    kind_total: f32,
+    width: usize,
+    height: usize,
+    row_sums: Vec<f64>,
+    row_cum: Vec<f64>,
+    row_prefix: Vec<f64>,
     total_err: f64,
     paintable: Vec<u32>,
     /// Smallest half-extent (world units) a candidate can have.
     h_min: f32,
+    ln_h_min: f32,
+    ln_12_diff: f32,
+    ln_105_diff: f32,
     smooth_bias: bool,
 }
 
 impl<'a> Sampler<'a> {
     fn new(target: &'a TargetCanvas, enabled: Vec<ShapeKind>, smooth_bias: bool) -> Self {
-        let (base, smooth) = if smooth_bias {
-            ([0.32f32, 0.46, 0.16, 0.06], true)
+        let base = if smooth_bias {
+            [0.32f32, 0.46, 0.16, 0.06]
         } else {
-            ([0.28f32, 0.34, 0.24, 0.14], false)
+            [0.28f32, 0.34, 0.24, 0.14]
         };
-        let mut weights = [0.0f32; 4];
-        for k in &enabled {
-            weights[k.code() as usize] = base[k.code() as usize];
+        let mut kind_weights = [(ShapeKind::Square, 0.0f32); 4];
+        let mut kind_total = 0.0f32;
+        let kind_count = enabled.len().min(4);
+        for (i, &k) in enabled.iter().take(4).enumerate() {
+            let w = base[k.code() as usize];
+            kind_weights[i] = (k, w);
+            kind_total += w;
         }
-        let paintable = (0..target.len() as u32).filter(|&i| target.opaque[i as usize]).collect();
+        let paintable = (0..target.len() as u32)
+            .filter(|&i| target.opaque[i as usize])
+            .collect();
         let h_min = (0.8 * target.px_size).max(0.8);
-        let _ = smooth;
+        let ln_h_min = h_min.ln();
+        let min_cap = h_min * 1.5;
+        let ln_12_diff = 12.0f32.max(min_cap).ln() - ln_h_min;
+        let ln_105_diff = 105.0f32.max(min_cap).ln() - ln_h_min;
+        let width = target.width as usize;
+        let height = target.height as usize;
         Self {
             target,
             enabled,
-            weights,
-            cum_err: vec![0.0; target.len()],
+            kind_weights,
+            kind_count,
+            kind_total,
+            width,
+            height,
+            row_sums: vec![0.0; height],
+            row_cum: vec![0.0; height],
+            row_prefix: vec![0.0; target.len()],
             total_err: 0.0,
             paintable,
             h_min,
+            ln_h_min,
+            ln_12_diff,
+            ln_105_diff,
             smooth_bias,
         }
     }
 
-    fn rebuild(&mut self, state: &CanvasState) {
+    #[inline]
+    fn rebuild_row(&mut self, state: &CanvasState, y: usize, is_trans: bool) {
+        let row_start = y * self.width;
+        let row_end = row_start + self.width;
+        let prefix = &mut self.row_prefix[row_start..row_end];
+        let err = if is_trans {
+            &state.err_opaque[row_start..row_end]
+        } else {
+            &state.err[row_start..row_end]
+        };
         let mut running = 0.0f64;
-        for i in 0..self.cum_err.len() {
-            if self.target.opaque[i] {
-                let e = state.err[i];
-                if e > 0.0 && e.is_finite() {
-                    running += e as f64;
-                }
+        for x in 0..self.width {
+            let e = err[x];
+            if e > 0.0 && e.is_finite() {
+                running += e as f64;
             }
-            self.cum_err[i] = running;
+            prefix[x] = running;
+        }
+        self.row_sums[y] = running;
+    }
+
+    #[inline]
+    fn recompute_row_cum(&mut self) {
+        let mut running = 0.0f64;
+        for y in 0..self.height {
+            running += self.row_sums[y];
+            self.row_cum[y] = running;
         }
         self.total_err = running;
     }
 
-    fn pick_kind(&self, rng: &mut ChaCha8Rng) -> ShapeKind {
-        let total: f32 = self.enabled.iter().map(|k| self.weights[k.code() as usize]).sum();
-        if total <= 0.0 {
-            return self.enabled[0];
+    fn rebuild_all(&mut self, state: &CanvasState) {
+        let is_trans = self.target.background.is_transparent();
+        for y in 0..self.height {
+            self.rebuild_row(state, y, is_trans);
         }
-        let mut u = rng.gen::<f32>() * total;
-        for k in &self.enabled {
-            let w = self.weights[k.code() as usize];
+        self.recompute_row_cum();
+    }
+
+    fn update_rows(&mut self, state: &CanvasState, y0: usize, y1: usize) {
+        let is_trans = self.target.background.is_transparent();
+        let y_end = y1.min(self.height);
+        for y in y0..y_end {
+            self.rebuild_row(state, y, is_trans);
+        }
+        self.recompute_row_cum();
+    }
+
+    #[inline]
+    fn layer_params(&self, layer: usize, total: usize) -> LayerSampleParams {
+        let p = if total > 1 {
+            layer as f32 / (total - 1) as f32
+        } else {
+            0.0
+        };
+        let ramp = p.powf(0.7);
+        let r_cap_ramp = (105.0 + (11.0 - 105.0) * ramp).max(self.h_min * 1.5);
+        LayerSampleParams {
+            ln_ramp_diff: r_cap_ramp.ln() - self.ln_h_min,
+        }
+    }
+
+    #[inline]
+    fn pick_kind(&self, rng: &mut ChaCha8Rng) -> ShapeKind {
+        if self.kind_total <= 0.0 {
+            return self.kind_weights[0].0;
+        }
+        let mut u = rng.gen::<f32>() * self.kind_total;
+        for i in 0..self.kind_count {
+            let (k, w) = self.kind_weights[i];
             if u <= w {
-                return *k;
+                return k;
             }
             u -= w;
         }
-        *self.enabled.last().unwrap()
+        self.kind_weights[self.kind_count - 1].0
     }
 
-    fn sample_weighted_index(&self, rng: &mut ChaCha8Rng) -> Option<usize> {
+    #[inline]
+    fn sample_weighted_xy(&self, rng: &mut ChaCha8Rng) -> Option<(u32, u32)> {
         if self.total_err <= 0.0 || self.paintable.is_empty() {
             return None;
         }
         let u = rng.gen::<f64>() * self.total_err;
-        let idx = self.cum_err.partition_point(|&v| v <= u).min(self.cum_err.len() - 1);
-        Some(idx)
+        let y = self
+            .row_cum
+            .partition_point(|&v| v <= u)
+            .min(self.height - 1);
+        let prev = if y > 0 { self.row_cum[y - 1] } else { 0.0 };
+        let u_local = (u - prev).max(0.0);
+        let row = &self.row_prefix[y * self.width..(y + 1) * self.width];
+        let x = row
+            .partition_point(|&v| v <= u_local)
+            .min(self.width - 1);
+        Some((x as u32, y as u32))
     }
 
-    fn uniform_paintable_index(&self, rng: &mut ChaCha8Rng) -> Option<usize> {
+    #[inline]
+    fn uniform_paintable_xy(&self, rng: &mut ChaCha8Rng) -> Option<(u32, u32)> {
         if self.paintable.is_empty() {
             return None;
         }
-        Some(self.paintable[rng.gen_range(0..self.paintable.len())] as usize)
+        let idx = self.paintable[rng.gen_range(0..self.paintable.len())];
+        let w = self.target.width;
+        Some((idx % w, idx / w))
     }
 
+    #[inline]
     fn sample_center(&self, rng: &mut ChaCha8Rng, weighted_prob: f32, jitter_scale: f32) -> (f32, f32) {
         let target = self.target;
         let use_weighted = rng.gen::<f32>() < weighted_prob || self.paintable.is_empty();
-        let idx = if use_weighted {
-            self.sample_weighted_index(rng)
-                .or_else(|| self.uniform_paintable_index(rng))
-                .unwrap_or(0)
+        let (pxi, pyi) = if use_weighted {
+            self.sample_weighted_xy(rng)
+                .or_else(|| self.uniform_paintable_xy(rng))
+                .unwrap_or((0, 0))
         } else {
-            self.uniform_paintable_index(rng).unwrap_or(0)
+            self.uniform_paintable_xy(rng).unwrap_or((0, 0))
         };
-        let pxi = idx as u32 % target.width;
-        let pyi = idx as u32 / target.width;
         let (wx, wy) = target.pixel_center_world(pxi, pyi);
         let jitter = jitter_scale * target.px_size;
         let cx = (wx + (rng.gen::<f32>() - 0.5) * jitter).clamp(-HALF_CANVAS, HALF_CANVAS);
@@ -1029,9 +1207,9 @@ impl<'a> Sampler<'a> {
         (cx, cy)
     }
 
-    fn sample_size(&self, rng: &mut ChaCha8Rng, r_cap: f32) -> (f32, f32) {
-        let r_cap = r_cap.max(self.h_min * 1.5);
-        let half_long = (self.h_min.ln() + rng.gen::<f32>() * (r_cap.ln() - self.h_min.ln())).exp();
+    #[inline]
+    fn sample_size_ln_diff(&self, rng: &mut ChaCha8Rng, ln_diff: f32) -> (f32, f32) {
+        let half_long = (self.ln_h_min + rng.gen::<f32>() * ln_diff).exp();
         let long = 2.0 * half_long;
         let (near, wide) = if self.smooth_bias { (0.25, 0.8) } else { (0.3, 1.2) };
         let aspect = if rng.gen::<f32>() < 0.6 {
@@ -1047,6 +1225,13 @@ impl<'a> Sampler<'a> {
         }
     }
 
+    #[inline]
+    fn sample_size(&self, rng: &mut ChaCha8Rng, r_cap: f32) -> (f32, f32) {
+        let r_cap = r_cap.max(self.h_min * 1.5);
+        self.sample_size_ln_diff(rng, r_cap.ln() - self.ln_h_min)
+    }
+
+    #[inline]
     fn sample_rotation(&self, rng: &mut ChaCha8Rng, kind: ShapeKind) -> f32 {
         if kind == ShapeKind::Square && rng.gen::<f32>() < 0.25 {
             (rng.gen_range(0..4) as f32) * 90.0 + (rng.gen::<f32>() - 0.5) * 4.0
@@ -1055,25 +1240,24 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    fn random_candidate(&mut self, rng: &mut ChaCha8Rng, layer: usize, total: usize) -> Candidate {
+    #[inline]
+    fn random_candidate(&mut self, rng: &mut ChaCha8Rng, lp: LayerSampleParams) -> Candidate {
         let kind = self.pick_kind(rng);
         let (cx, cy) = self.sample_center(rng, 0.78, 1.6);
 
         // Size regime: coarse-to-fine ramp, an always-on detail band, and a
         // chance of any size for uncovered regions. Text/line art gets small
         // candidates from the very first layers.
-        let p = if total > 1 { layer as f32 / (total - 1) as f32 } else { 0.0 };
-        let ramp = p.powf(0.7);
         let u = rng.gen::<f32>();
-        let r_cap = if u < 0.55 {
-            105.0 + (11.0 - 105.0) * ramp
+        let ln_diff = if u < 0.55 {
+            lp.ln_ramp_diff
         } else if u < 0.80 {
-            12.0
+            self.ln_12_diff
         } else {
-            105.0
+            self.ln_105_diff
         };
 
-        let (width, height) = self.sample_size(rng, r_cap);
+        let (width, height) = self.sample_size_ln_diff(rng, ln_diff);
         let rotation = self.sample_rotation(rng, kind);
         Candidate {
             kind,
@@ -1189,7 +1373,8 @@ fn mutate_candidate(rng: &mut ChaCha8Rng, base: &Candidate, round: u32, rounds: 
 }
 
 /// Replays finished layers into a fresh `CanvasState` (for verification and
-/// compaction).
+/// compaction tests).
+#[cfg(test)]
 fn replay_state(target: &TargetCanvas, layers: &[ShapeLayer]) -> CanvasState {
     let mut state = CanvasState::new(target);
     for l in layers {
@@ -1206,51 +1391,111 @@ fn replay_state(target: &TargetCanvas, layers: &[ShapeLayer]) -> CanvasState {
     state
 }
 
-/// Calls `f(index)` for every working-grid pixel covered by `layer` (same
-/// pixel-centre test as the scorer, skew-aware).
-fn for_each_layer_pixel(target: &TargetCanvas, layer: &ShapeLayer, mut f: impl FnMut(usize)) {
-    if layer.scale_x <= 0.0 || layer.scale_y <= 0.0 || !layer.scale_x.is_finite() || !layer.scale_y.is_finite() {
-        return;
+/// Evaluates the unweighted RMSE of `active_indices` directly via top-down
+/// strip-parallel rasterization with early-out, avoiding `CanvasState`
+/// allocation and intermediate pixel overwrites.
+fn eval_trial_rmse_parallel(
+    target: &TargetCanvas,
+    scans: &[Option<ShapeScanline>],
+    colors_f32: &[[f32; 3]],
+    active_indices: &[usize],
+) -> f32 {
+    if target.opaque_count == 0 {
+        return 0.0;
     }
-    let (min_x, min_y, max_x, max_y) = world_aabb(layer);
-    let px = target.px_size;
-    let w = target.width as i32;
-    let h = target.height as i32;
-    let x0 = (((min_x + HALF_CANVAS) / px).floor() as i32).max(0);
-    let x1 = (((max_x + HALF_CANVAS) / px).ceil() as i32).min(w);
-    let y0 = (((HALF_CANVAS - max_y) / px).floor() as i32).max(0);
-    let y1 = (((HALF_CANVAS - min_y) / px).ceil() as i32).min(h);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let (sin, cos) = layer.rotation.to_radians().sin_cos();
-    let inv_sx = 1.0 / layer.scale_x;
-    let inv_sy = 1.0 / layer.scale_y;
-    let skew = layer.skew;
-    let du_dx = cos * px;
-    let dv_dx = -sin * px;
-    let dlx_dx = (du_dx - skew * dv_dx) * inv_sx;
-    let dly_dx = dv_dx * inv_sy;
-    let wx0 = -HALF_CANVAS + (x0 as f32 + 0.5) * px;
-    let wy0 = HALF_CANVAS - (y0 as f32 + 0.5) * px;
-    let dx0 = wx0 - layer.x;
+    const STRIP_H: usize = 16;
     let width = target.width as usize;
-    for py in y0..y1 {
-        let wy = wy0 - (py - y0) as f32 * px;
-        let dy = wy - layer.y;
-        let u = cos * dx0 + sin * dy;
-        let v = -sin * dx0 + cos * dy;
-        let mut lx = (u - skew * v) * inv_sx;
-        let mut ly = v * inv_sy;
-        let row = py as usize * width;
-        for px_i in x0..x1 {
-            if contains_local(layer.kind, lx, ly) {
-                f(row + px_i as usize);
-            }
-            lx += dlx_dx;
-            ly += dly_dx;
-        }
-    }
+    let height = target.height as usize;
+    let n_strips = (height + STRIP_H - 1) / STRIP_H;
+    let bg = target.background;
+    let target_rgb = target.target_rgb.as_slice();
+    let target_t2 = target.target_t2.as_slice();
+    let opaque = target.opaque.as_slice();
+
+    let strip_energies: Vec<f64> = (0..n_strips)
+        .into_par_iter()
+        .map_init(
+            || vec![u32::MAX; STRIP_H * width],
+            |strip_top, s| {
+                let sy0 = s * STRIP_H;
+                let sy1 = (sy0 + STRIP_H).min(height);
+                let strip_len = (sy1 - sy0) * width;
+                let top = &mut strip_top[..strip_len];
+                top.fill(u32::MAX);
+
+                let mut remaining = strip_len;
+                for &li in active_indices.iter().rev() {
+                    let Some(scan) = scans[li] else {
+                        continue;
+                    };
+                    if scan.y1 <= sy0 || scan.y0 >= sy1 {
+                        continue;
+                    }
+                    let ry0 = scan.y0.max(sy0);
+                    let ry1 = scan.y1.min(sy1);
+                    let li_u32 = li as u32;
+                    for py in ry0..ry1 {
+                        if let Some((ix0, ix1)) = scan.row_span(py) {
+                            let row = (py - sy0) * width;
+                            for p in (row + ix0)..(row + ix1) {
+                                if top[p] == u32::MAX {
+                                    top[p] = li_u32;
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+
+                let base = sy0 * width;
+                let mut plain_energy = 0.0f64;
+                match bg {
+                    BackgroundMode::Solid(bg_u8) => {
+                        let bgf = [bg_u8[0] as f32, bg_u8[1] as f32, bg_u8[2] as f32];
+                        for p in 0..strip_len {
+                            let ti = top[p];
+                            let c = if ti != u32::MAX {
+                                colors_f32[ti as usize]
+                            } else {
+                                bgf
+                            };
+                            let t = target_rgb[base + p];
+                            let dr = t[0] - c[0];
+                            let dg = t[1] - c[1];
+                            let db = t[2] - c[2];
+                            plain_energy += (dr * dr + dg * dg + db * db) as f64;
+                        }
+                    }
+                    BackgroundMode::Transparent => {
+                        for p in 0..strip_len {
+                            let gp = base + p;
+                            if !opaque[gp] {
+                                continue;
+                            }
+                            let ti = top[p];
+                            if ti != u32::MAX {
+                                let c = colors_f32[ti as usize];
+                                let t = target_rgb[gp];
+                                let dr = t[0] - c[0];
+                                let dg = t[1] - c[1];
+                                let db = t[2] - c[2];
+                                plain_energy += (dr * dr + dg * dg + db * db) as f64;
+                            } else {
+                                plain_energy += target_t2[gp] as f64;
+                            }
+                        }
+                    }
+                }
+                plain_energy
+            },
+        )
+        .collect();
+
+    let total_plain: f64 = strip_energies.iter().sum();
+    ((total_plain.max(0.0)) / (3.0 * target.opaque_count as f64)).sqrt() as f32
 }
 
 /// Removes low-contribution layers while keeping the plain RMSE within a small
@@ -1263,6 +1508,7 @@ fn for_each_layer_pixel(target: &TargetCanvas, layer: &ShapeLayer, mut f: impl F
 /// `ratio` × average layer contribution are pruned in batches; every batch is
 /// verified by replaying the remaining layers and measuring the real RMSE, and
 /// is rolled back (halved) if the tolerance would be exceeded.
+#[cfg(test)]
 pub(crate) fn compact_layers(
     target: &TargetCanvas,
     layers: &[ShapeLayer],
@@ -1270,100 +1516,224 @@ pub(crate) fn compact_layers(
     max_rounds: usize,
 ) -> (Vec<ShapeLayer>, CompactionStats) {
     let initial_state = CanvasState::new(target);
-    let initial_energy = initial_state.energy.max(1e-12);
     let before_state = replay_state(target, layers);
-    let before_rmse = before_state.rmse();
+    compact_layers_with_state(
+        target,
+        layers,
+        initial_state.energy,
+        before_state.energy,
+        before_state.rmse(),
+        ratio,
+        max_rounds,
+    )
+}
+
+fn compact_layers_with_state(
+    target: &TargetCanvas,
+    layers: &[ShapeLayer],
+    initial_energy_raw: f64,
+    base_energy: f64,
+    before_rmse: f32,
+    ratio: f32,
+    max_rounds: usize,
+) -> (Vec<ShapeLayer>, CompactionStats) {
+    let initial_energy = initial_energy_raw.max(1e-12);
     let before_count = layers.len();
-    let base_energy = before_state.energy;
     let max_rmse_after = before_rmse * 1.015 + 1e-4;
     let avg_gain = ((initial_energy - base_energy).max(0.0)) / before_count.max(1) as f64;
     let threshold = ratio as f64 * avg_gain.max(initial_energy * 1e-9);
+    let debug_compact = std::env::var_os("FVR_DEBUG_COMPACT").is_some();
 
-    let mut active = vec![true; layers.len()];
-    let mut best_layers = layers.to_vec();
+    let scans: Vec<Option<ShapeScanline>> = layers
+        .iter()
+        .map(|l| ShapeScanline::from_layer(l, target.width, target.height, target.px_size))
+        .collect();
+    let colors_f32: Vec<[f32; 3]> = layers
+        .iter()
+        .map(|l| [l.color[0] as f32, l.color[1] as f32, l.color[2] as f32])
+        .collect();
+
+    const STRIP_H: usize = 16;
+    let width = target.width as usize;
+    let height = target.height as usize;
+    let n_strips = (height + STRIP_H - 1) / STRIP_H;
+    let n_layers = layers.len();
+    let bg = target.background;
+    let target_rgb = target.target_rgb.as_slice();
+    let target_t2 = target.target_t2.as_slice();
+    let opaque = target.opaque.as_slice();
+    let weight = target.weight.as_slice();
+
+    let mut active = vec![true; n_layers];
     let mut best_rmse = before_rmse;
-    let n_pix = target.len();
-    let mut costs = vec![f64::INFINITY; layers.len()];
+    let mut costs = vec![f64::INFINITY; n_layers];
+    let mut active_idx: Vec<usize> = Vec::with_capacity(n_layers);
+    let mut eligible: Vec<(f64, usize)> = Vec::with_capacity(n_layers);
+    let mut trial = vec![false; n_layers];
+    let mut trial_idx: Vec<usize> = Vec::with_capacity(n_layers);
 
     for _round in 0..max_rounds {
-        let active_idx: Vec<usize> = (0..layers.len()).filter(|&i| active[i]).collect();
+        active_idx.clear();
+        for i in 0..n_layers {
+            if active[i] {
+                active_idx.push(i);
+            }
+        }
         if active_idx.len() <= 2 {
             break;
         }
-        // Topmost and second-topmost active layer per pixel.
-        let mut top = vec![u32::MAX; n_pix];
-        let mut second = vec![u32::MAX; n_pix];
-        for &li in active_idx.iter().rev() {
-            for_each_layer_pixel(target, &layers[li], |p| {
-                if top[p] == u32::MAX {
-                    top[p] = li as u32;
-                } else if second[p] == u32::MAX {
-                    second[p] = li as u32;
-                }
-            });
-        }
+
+        // Compute topmost & second-topmost active layer and removal costs per
+        // strip in parallel (strip buffers stay L1/L2 resident).
+        let strip_costs: Vec<Vec<f64>> = (0..n_strips)
+            .into_par_iter()
+            .map_init(
+                || (vec![u32::MAX; STRIP_H * width], vec![u32::MAX; STRIP_H * width]),
+                |(strip_top, strip_second), s| {
+                    let sy0 = s * STRIP_H;
+                    let sy1 = (sy0 + STRIP_H).min(height);
+                    let strip_len = (sy1 - sy0) * width;
+                    let top = &mut strip_top[..strip_len];
+                    let second = &mut strip_second[..strip_len];
+                    top.fill(u32::MAX);
+                    second.fill(u32::MAX);
+
+                    let mut remaining_second = strip_len;
+                    for &li in active_idx.iter().rev() {
+                        let Some(scan) = scans[li] else {
+                            continue;
+                        };
+                        if scan.y1 <= sy0 || scan.y0 >= sy1 {
+                            continue;
+                        }
+                        let ry0 = scan.y0.max(sy0);
+                        let ry1 = scan.y1.min(sy1);
+                        let li_u32 = li as u32;
+                        for py in ry0..ry1 {
+                            if let Some((ix0, ix1)) = scan.row_span(py) {
+                                let row = (py - sy0) * width;
+                                for p in (row + ix0)..(row + ix1) {
+                                    if top[p] == u32::MAX {
+                                        top[p] = li_u32;
+                                    } else if second[p] == u32::MAX {
+                                        second[p] = li_u32;
+                                        remaining_second -= 1;
+                                    }
+                                }
+                            }
+                        }
+                        if remaining_second == 0 {
+                            break;
+                        }
+                    }
+
+                    let mut local_costs = vec![0.0f64; n_layers];
+                    let base = sy0 * width;
+                    match bg {
+                        BackgroundMode::Solid(bg_u8) => {
+                            let bgf = [bg_u8[0] as f32, bg_u8[1] as f32, bg_u8[2] as f32];
+                            for p in 0..strip_len {
+                                let ti = top[p];
+                                if ti == u32::MAX {
+                                    continue;
+                                }
+                                let li = ti as usize;
+                                let gp = base + p;
+                                let t = target_rgb[gp];
+                                let w = weight[gp] as f64;
+                                let top_c = colors_f32[li];
+                                let d0 = t[0] - top_c[0];
+                                let d1 = t[1] - top_c[1];
+                                let d2 = t[2] - top_c[2];
+                                let cur = w * (d0 * d0 + d1 * d1 + d2 * d2) as f64;
+                                let si = second[p];
+                                let below_c = if si != u32::MAX {
+                                    colors_f32[si as usize]
+                                } else {
+                                    bgf
+                                };
+                                let e0 = t[0] - below_c[0];
+                                let e1 = t[1] - below_c[1];
+                                let e2 = t[2] - below_c[2];
+                                let new = w * (e0 * e0 + e1 * e1 + e2 * e2) as f64;
+                                local_costs[li] += new - cur;
+                            }
+                        }
+                        BackgroundMode::Transparent => {
+                            for p in 0..strip_len {
+                                let ti = top[p];
+                                if ti == u32::MAX {
+                                    continue;
+                                }
+                                let li = ti as usize;
+                                let gp = base + p;
+                                let si = second[p];
+                                if opaque[gp] {
+                                    let t = target_rgb[gp];
+                                    let w = weight[gp] as f64;
+                                    let top_c = colors_f32[li];
+                                    let d0 = t[0] - top_c[0];
+                                    let d1 = t[1] - top_c[1];
+                                    let d2 = t[2] - top_c[2];
+                                    let cur = w * (d0 * d0 + d1 * d1 + d2 * d2) as f64;
+                                    let new = if si != u32::MAX {
+                                        let below_c = colors_f32[si as usize];
+                                        let e0 = t[0] - below_c[0];
+                                        let e1 = t[1] - below_c[1];
+                                        let e2 = t[2] - below_c[2];
+                                        w * (e0 * e0 + e1 * e1 + e2 * e2) as f64
+                                    } else {
+                                        w * target_t2[gp] as f64
+                                    };
+                                    local_costs[li] += new - cur;
+                                } else if si == u32::MAX {
+                                    // Dropping the last layer over a transparent pixel restores transparency.
+                                    local_costs[li] -= weight[gp] as f64;
+                                }
+                            }
+                        }
+                    }
+                    local_costs
+                },
+            )
+            .collect();
+
         for &li in &active_idx {
             costs[li] = 0.0;
         }
-        for p in 0..n_pix {
-            let ti = top[p];
-            if ti == u32::MAX {
-                continue;
+        for sc in &strip_costs {
+            for &li in &active_idx {
+                costs[li] += sc[li];
             }
-            let li = ti as usize;
-            let top_color = layers[li].color;
-            let below = if second[p] != u32::MAX {
-                Some(layers[second[p] as usize].color)
-            } else {
-                None
-            };
-            let (cur_err, new_err) = if target.opaque[p] {
-                let t = target.target_rgb[p];
-                let w = target.weight[p] as f64;
-                let dt = [
-                    t[0] - top_color[0] as f32,
-                    t[1] - top_color[1] as f32,
-                    t[2] - top_color[2] as f32,
-                ];
-                let cur = w * (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]) as f64;
-                let new = match below {
-                    Some(c) => {
-                        let dc = [t[0] - c[0] as f32, t[1] - c[1] as f32, t[2] - c[2] as f32];
-                        w * (dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) as f64
-                    }
-                    None => match target.background {
-                        BackgroundMode::Solid(bg) => {
-                            let dc = [t[0] - bg[0] as f32, t[1] - bg[1] as f32, t[2] - bg[2] as f32];
-                            w * (dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) as f64
-                        }
-                        BackgroundMode::Transparent => w * target.target_t2[p] as f64,
-                    },
-                };
-                (cur, new)
-            } else {
-                // Transparent target: painting it costs `weight[p]`; dropping
-                // the last layer over it restores transparency (cost 0).
-                let cur = target.weight[p] as f64;
-                let new = if below.is_some() { target.weight[p] as f64 } else { 0.0 };
-                (cur, new)
-            };
-            costs[li] += new_err - cur_err;
         }
 
-        if std::env::var_os("FVR_DEBUG_COMPACT").is_some() {
+        if debug_compact {
             let mut sorted: Vec<f64> = costs.iter().copied().filter(|c| c.is_finite()).collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let q = |p: f64| sorted.get(((sorted.len() as f64 * p) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let q = |p: f64| {
+                sorted
+                    .get(((sorted.len() as f64 * p) as usize).min(sorted.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
             eprintln!(
                 "[compact] round {} active={} threshold={:.3e} min={:.3e} p10={:.3e} median={:.3e} avg_gain={:.3e}",
-                _round, active_idx.len(), threshold, q(0.0), q(0.10), q(0.50), avg_gain
+                _round,
+                active_idx.len(),
+                threshold,
+                q(0.0),
+                q(0.10),
+                q(0.50),
+                avg_gain
             );
         }
-        let mut eligible: Vec<(f64, usize)> = active_idx
-            .iter()
-            .filter(|&&li| costs[li] <= threshold)
-            .map(|&li| (costs[li], li))
-            .collect();
+
+        eligible.clear();
+        for &li in &active_idx {
+            if costs[li] <= threshold {
+                eligible.push((costs[li], li));
+            }
+        }
         if eligible.is_empty() {
             break;
         }
@@ -1372,25 +1742,23 @@ pub(crate) fn compact_layers(
         eligible.truncate(max_batch);
 
         // Find the largest prefix of low-cost layers whose removal keeps the
-        // real (replayed) RMSE within tolerance; halving search.
+        // real RMSE within tolerance; halving search.
         let mut accepted = false;
         let mut take = eligible.len();
         while take > 0 {
-            let mut trial = active.clone();
+            trial.copy_from_slice(&active);
             for &(_, li) in eligible.iter().take(take) {
                 trial[li] = false;
             }
-            let trial_layers: Vec<ShapeLayer> = layers
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| trial[*i])
-                .map(|(_, l)| l.clone())
-                .collect();
-            let trial_state = replay_state(target, &trial_layers);
-            let trial_rmse = trial_state.rmse();
+            trial_idx.clear();
+            for i in 0..n_layers {
+                if trial[i] {
+                    trial_idx.push(i);
+                }
+            }
+            let trial_rmse = eval_trial_rmse_parallel(target, &scans, &colors_f32, &trial_idx);
             if trial_rmse <= max_rmse_after {
-                active = trial;
-                best_layers = trial_layers;
+                active.copy_from_slice(&trial);
                 best_rmse = trial_rmse;
                 accepted = true;
                 break;
@@ -1402,6 +1770,12 @@ pub(crate) fn compact_layers(
         }
     }
 
+    let best_layers: Vec<ShapeLayer> = layers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| active[*i])
+        .map(|(_, l)| l.clone())
+        .collect();
     let stats = CompactionStats {
         before_count,
         after_count: best_layers.len(),
