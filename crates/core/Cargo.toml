@@ -14,7 +14,4 @@ flate2.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-wgpu.workspace = true
-bytemuck.workspace = true
-pollster.workspace = true
 time.workspace = true

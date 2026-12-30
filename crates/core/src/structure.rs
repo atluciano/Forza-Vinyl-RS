@@ -18,7 +18,7 @@
 //!
 //! Candidates carry no colour: the scorer still computes the optimal weighted
 //! mean colour and gain for the current canvas, so structured proposals compete
-//! fairly with the random batch on the GPU/CPU.
+//! fairly with the other proposals on the CPU scorer.
 
 use std::collections::{HashMap, HashSet};
 
@@ -273,7 +273,7 @@ pub fn build_structured_candidates(target: &TargetCanvas) -> Vec<Candidate> {
     let mut push_candidate = |cand: Candidate, area_px: f32| {
         let rot = ((cand.rotation % 360.0) + 360.0) % 360.0;
         let sig = (
-            cand.kind.gpu_code() as u8,
+            cand.kind.code() as u8,
             (cand.x * 2.0).round() as i64,
             (cand.y * 2.0).round() as i64,
             (cand.scale_x * 100.0).round() as i64,

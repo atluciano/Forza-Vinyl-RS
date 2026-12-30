@@ -24,7 +24,6 @@ use image::RgbaImage;
 use forza_vinyl_core::direct::{self, DetectedGame, ExportReport};
 use forza_vinyl_core::export::{save_png, write_shapes_json, ShapesMeta};
 use forza_vinyl_core::fls::write_3so;
-use forza_vinyl_core::gpu::GpuContext;
 use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
@@ -169,7 +168,6 @@ struct ResultState {
     rmse: f32,
     elapsed_ms: u64,
     backend: String,
-    gpu_error: Option<String>,
     cancelled: bool,
     completed: bool,
     requested: usize,
@@ -198,8 +196,6 @@ struct PersistedSettings {
     #[serde(default)]
     bg_color: Option<[u8; 3]>,
     #[serde(default)]
-    use_gpu: Option<bool>,
-    #[serde(default)]
     enabled: Option<ShapeSelection>,
     #[serde(default)]
     display_bg: Option<String>,
@@ -226,7 +222,6 @@ struct UiConfig {
     enabled: ShapeSelection,
     bg_mode: BgMode,
     bg_color: [u8; 3],
-    use_gpu: bool,
     view_mode: ViewMode,
     display_bg: CanvasDisplayBg,
     display_bg_custom: [u8; 3],
@@ -271,8 +266,6 @@ struct ForzaVinylApp {
     job: Option<RunningJob>,
     result: Option<ResultState>,
     textures: AppTextures,
-    gpu: Option<GpuContext>,
-    gpu_init_error: Option<String>,
     fls_exe: Option<PathBuf>,
     last_dir: Option<PathBuf>,
     status: Status,
@@ -293,24 +286,6 @@ impl ForzaVinylApp {
         let ctx = cc.egui_ctx.clone();
         install_theme(&ctx);
 
-        // Share eframe's wgpu device with the compute backend.
-        let (gpu, gpu_init_error) = match cc.wgpu_render_state.as_ref() {
-            Some(rs) => {
-                let info = rs.adapter.get_info();
-                (
-                    Some(GpuContext {
-                        device: rs.device.clone(),
-                        queue: rs.queue.clone(),
-                        adapter_name: info.name.clone(),
-                        backend: format!("{:?}", info.backend),
-                    }),
-                    None,
-                )
-            }
-            None => (None, Some("renderizador wgpu indisponível no eframe".to_string())),
-        };
-        let _ = gpu.as_ref().map(|g| g.label());
-
         let persisted = load_persisted_settings();
         let config = UiConfig {
             shape_count: persisted.shape_count.unwrap_or(1500).clamp(1, MAX_SHAPES),
@@ -322,7 +297,6 @@ impl ForzaVinylApp {
                 _ => BgMode::Transparent,
             },
             bg_color: persisted.bg_color.unwrap_or([24, 24, 30]),
-            use_gpu: persisted.use_gpu.unwrap_or(true),
             view_mode: ViewMode::Original,
             display_bg: CanvasDisplayBg::from_key(persisted.display_bg.as_deref().unwrap_or("checker")),
             display_bg_custom: persisted.display_bg_custom.unwrap_or([70, 70, 84]),
@@ -343,10 +317,7 @@ impl ForzaVinylApp {
             .filter(|key| games.iter().any(|g| &g.key() == key))
             .or_else(|| games.iter().find(|g| g.has_save()).map(|g| g.key()));
 
-        let status = match &gpu {
-            Some(g) => Status::info(format!("GPU pronta: {}", g.label())),
-            None => Status::info("GPU indisponível — a geração usará a CPU (rayon)."),
-        };
+        let status = Status::info("Pronto — backend CPU (rayon).");
 
         let mut app = Self {
             source: None,
@@ -354,8 +325,6 @@ impl ForzaVinylApp {
             job: None,
             result: None,
             textures: AppTextures::default(),
-            gpu,
-            gpu_init_error,
             fls_exe,
             last_dir,
             status,
@@ -391,7 +360,6 @@ impl ForzaVinylApp {
                 BgMode::Solid => "solid".to_string(),
             }),
             bg_color: Some(self.config.bg_color),
-            use_gpu: Some(self.config.use_gpu),
             enabled: Some(self.config.enabled),
             display_bg: Some(self.config.display_bg.key().to_string()),
             display_bg_custom: Some(self.config.display_bg_custom),
@@ -428,7 +396,6 @@ impl ForzaVinylApp {
             preset: self.config.preset,
             enabled,
             background: self.config.background(),
-            use_gpu: self.config.use_gpu,
             edge_emphasis: self.config.edge_emphasis.clamp(0.0, 8.0),
             smooth_bias: self.config.smooth_bias,
             compact: self.config.compact,
@@ -440,13 +407,12 @@ impl ForzaVinylApp {
     fn config_fingerprint(config: &GenerationConfig) -> u64 {
         let mut h = DefaultHasher::new();
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
             config.shape_count,
             config.seed,
             config.preset,
             config.enabled,
             config.background,
-            config.use_gpu,
             config.edge_emphasis,
             config.smooth_bias,
             config.compact,
@@ -573,7 +539,6 @@ impl ForzaVinylApp {
         let project_name = sanitize_file_stem(&src.stem);
         let source_name = src.file_name.clone();
         let source_stem = src.stem.clone();
-        let gpu = if config.use_gpu { self.gpu.clone() } else { None };
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
         let worker_ctx = ctx.clone();
@@ -587,7 +552,7 @@ impl ForzaVinylApp {
                 let _ = progress_tx.send(WorkerMsg::Progress(p));
                 progress_ctx.request_repaint();
             };
-            let outcome = generate(&src.image, &worker_config, gpu.as_ref(), &worker_cancel, &mut on_progress);
+            let outcome = generate(&src.image, &worker_config, &worker_cancel, &mut on_progress);
             let group = VinylGroup::new(project_name, outcome.layers.clone());
             let preview = if group.layers.is_empty() {
                 RgbaImage::new(8, 8)
@@ -677,7 +642,6 @@ impl ForzaVinylApp {
                 rmse: outcome.rmse,
                 elapsed_ms: outcome.elapsed_ms,
                 backend: outcome.backend_used.clone(),
-                gpu_error: outcome.gpu_error.clone(),
                 cancelled: outcome.cancelled,
                 completed: outcome.completed,
                 requested: outcome.shape_count_requested,
@@ -704,7 +668,7 @@ impl ForzaVinylApp {
                     "Pronto: {layers} formas em {secs:.1}s{compact_note} ({})",
                     short_backend(&outcome.backend_used)
                 ))
-            } else if outcome.gpu_error.is_none() && layers < outcome.shape_count_requested && outcome.rmse > 0.0 {
+            } else if layers < outcome.shape_count_requested && outcome.rmse > 0.0 {
                 Status::success(format!(
                     "Pronto: {layers} formas (limite {}; parada por ganho marginal){compact_note} em {secs:.1}s.",
                     outcome.shape_count_requested
@@ -1040,14 +1004,7 @@ impl ForzaVinylApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                match &self.gpu {
-                    Some(g) => {
-                        ui.label(RichText::new(format!("GPU  {}", g.label())).size(12.5).color(OK_GREEN));
-                    }
-                    None => {
-                        ui.label(RichText::new("CPU (GPU indisponível)").size(12.5).color(WARN_YELLOW));
-                    }
-                }
+                ui.label(RichText::new("CPU (rayon)").size(12.5).color(OK_GREEN));
             });
         });
     }
@@ -1139,17 +1096,10 @@ impl ForzaVinylApp {
                                     }
                                 });
                         });
-                        let detail = if self.config.use_gpu && self.gpu.is_some() {
-                            format!(
-                                "Canvas {}x{}  ·  lote GPU {} + refinamento CPU ({} rodadas x {} tentativas)",
-                                params.work_res, params.work_res, params.gpu_batch, params.refine_rounds, params.refine_trials
-                            )
-                        } else {
-                            format!(
-                                "Canvas {}x{}  ·  {} candidatos/camada + refinamento ({} x {})",
-                                params.work_res, params.work_res, params.candidates, params.refine_rounds, params.refine_trials
-                            )
-                        };
+                        let detail = format!(
+                            "Canvas {}x{}  ·  {} candidatos/camada + refinamento ({} x {})",
+                            params.work_res, params.work_res, params.candidates, params.refine_rounds, params.refine_trials
+                        );
                         ui.label(RichText::new(detail).weak().size(11.5));
 
                         ui.add_space(6.0);
@@ -1224,20 +1174,6 @@ impl ForzaVinylApp {
                             RichText::new("Parar quando o ganho ficar marginal").size(12.5),
                         )
                         .on_hover_text("Interrompe a geração quando uma camada nova melhora quase nada — evita gastar centenas de camadas na cauda.");
-
-                        ui.add_space(6.0);
-                        match &self.gpu {
-                            Some(_) => {
-                                ui.checkbox(&mut self.config.use_gpu, RichText::new("Usar GPU (wgpu) para pontuar candidatos").size(12.5));
-                                ui.label(RichText::new("Sem GPU: CPU multi-thread (rayon), mesmo resultado.").weak().size(11.0));
-                            }
-                            None => {
-                                let mut off = false;
-                                ui.add_enabled(false, egui::Checkbox::new(&mut off, RichText::new("GPU indisponível — usando CPU (rayon)").size(12.5)));
-                                let why = self.gpu_init_error.clone().unwrap_or_else(|| "sem adaptador wgpu".to_string());
-                                ui.label(RichText::new(why).weak().size(11.0));
-                            }
-                        }
                     });
 
                     ui.add_space(10.0);
@@ -1430,11 +1366,6 @@ impl ForzaVinylApp {
                                 if ui.add_sized([ui.available_width(), 30.0], egui::Button::new("Selecionar ForzaLiveryStudio.exe…")).clicked() {
                                     actions.pick_fls = true;
                                 }
-                            }
-                        }
-                        if let Some(gpu_err) = &res.gpu_error {
-                            if !res.backend.starts_with("GPU (wgpu):") {
-                                ui.label(RichText::new(format!("Aviso GPU: {gpu_err}")).color(WARN_YELLOW).size(11.0));
                             }
                         }
                     } else {

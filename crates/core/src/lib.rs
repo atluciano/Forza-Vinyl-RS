@@ -9,7 +9,6 @@ pub mod direct;
 pub mod export;
 pub mod fls;
 pub mod generator;
-pub mod gpu;
 pub mod model;
 pub mod native;
 pub mod raster;
@@ -18,7 +17,7 @@ pub mod structure;
 pub mod target;
 
 pub use generator::{
-    generate, BackendPreference, CompactionStats, GenerationConfig, GenerationOutcome, Progress,
+    generate, CompactionStats, GenerationConfig, GenerationOutcome, Progress,
     QualityPreset, ShapeSelection, DEFAULT_SPILL_COST, MAX_SHAPES,
 };
 pub use target::DEFAULT_EDGE_EMPHASIS;

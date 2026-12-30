@@ -7,7 +7,6 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forza_vinyl_core::export::{save_png, shapes_json, ShapesMeta};
 use forza_vinyl_core::fls::write_3so;
-use forza_vinyl_core::gpu::GpuContext;
 use forza_vinyl_core::model::{BackgroundMode, ShapeKind, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::target::source_preview;
@@ -24,8 +23,6 @@ struct Cli {
 enum Command {
     /// Generate a vinyl group from an image
     Generate(GenerateArgs),
-    /// Print information about the GPU backend that would be used
-    GpuInfo,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -45,13 +42,6 @@ impl From<PresetArg> for QualityPreset {
             PresetArg::Ultra => QualityPreset::Ultra,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BackendArg {
-    Auto,
-    Cpu,
-    Gpu,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -88,9 +78,6 @@ struct GenerateArgs {
     /// Restrict primitives, comma separated: square,circle,triangle,right-triangle
     #[arg(long, value_delimiter = ',')]
     only: Option<Vec<ShapeArg>>,
-    /// Compute backend
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
     /// How much contours / line art outweigh flat areas (0 disables)
     #[arg(long, default_value_t = 2.5)]
     edge_emphasis: f32,
@@ -127,13 +114,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Generate(args) => cmd_generate(args),
-        Command::GpuInfo => {
-            match GpuContext::new_standalone() {
-                Ok(ctx) => println!("GPU disponível: {}", ctx.label()),
-                Err(err) => println!("GPU indisponível: {err}"),
-            }
-            Ok(())
-        }
     }
 }
 
@@ -216,30 +196,11 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         preset,
         enabled,
         background,
-        use_gpu: !matches!(args.backend, BackendArg::Cpu),
         edge_emphasis: args.edge_emphasis.clamp(0.0, 10.0),
         smooth_bias: !args.no_smooth_bias,
         compact: !args.no_compact,
         auto_stop: !args.no_auto_stop,
         structured: !args.no_structure,
-    };
-
-    let gpu = if matches!(args.backend, BackendArg::Cpu) {
-        None
-    } else {
-        match GpuContext::new_standalone() {
-            Ok(ctx) => {
-                println!("Backend GPU: {}", ctx.label());
-                Some(ctx)
-            }
-            Err(err) => {
-                if matches!(args.backend, BackendArg::Gpu) {
-                    return Err(format!("GPU solicitada, mas indisponível: {err}").into());
-                }
-                println!("Aviso: GPU indisponível ({err}); usando CPU.");
-                None
-            }
-        }
     };
 
     println!(
@@ -273,7 +234,7 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         };
-        generate(&source, &config, gpu.as_ref(), &cancel, &mut on_progress)
+        generate(&source, &config, &cancel, &mut on_progress)
     };
     let _ = started;
 
@@ -330,11 +291,6 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
             "Compactação: {} → {} camadas ({} removidas) | RMSE {:.2} → {:.2}",
             c.before_count, c.after_count, c.removed, c.before_rmse, c.after_rmse
         );
-    }
-    if let Some(err) = &outcome.gpu_error {
-        if !outcome.backend_used.starts_with("GPU (wgpu):") {
-            println!("GPU: {err}");
-        }
     }
     println!("Arquivos:");
     for p in [&path_3so, &path_json, &path_preview, &path_target, &path_debug_json] {

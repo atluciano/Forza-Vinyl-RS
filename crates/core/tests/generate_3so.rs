@@ -7,11 +7,10 @@ use std::sync::atomic::AtomicBool;
 use flate2::read::GzDecoder;
 use forza_vinyl_core::export::{save_png, shapes_json, ShapesMeta};
 use forza_vinyl_core::fls::{decode_3so, encode_3so, write_3so};
-use forza_vinyl_core::gpu::GpuContext;
 use forza_vinyl_core::model::{BackgroundMode, VinylGroup};
 use forza_vinyl_core::raster::render_layers;
 use forza_vinyl_core::{
-    generate, GenerationConfig, QualityPreset, ShapeKind, ShapeSelection,
+    generate, GenerationConfig, QualityPreset, ShapeSelection,
 };
 use image::{Rgba, RgbaImage};
 
@@ -40,7 +39,6 @@ fn draft_config(background: BackgroundMode, shapes: usize) -> GenerationConfig {
         preset: QualityPreset::Draft,
         enabled: ShapeSelection::all(),
         background,
-        use_gpu: false,
         edge_emphasis: 2.5,
         smooth_bias: true,
         compact: false,
@@ -57,7 +55,7 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
     let img = sample_image(96, 72);
     let config = draft_config(BackgroundMode::Transparent, 36);
     let cancel = AtomicBool::new(false);
-    let outcome = generate(&img, &config, None, &cancel, &mut |_| {});
+    let outcome = generate(&img, &config, &cancel, &mut |_| {});
     assert!(!outcome.layers.is_empty());
 
     let group = VinylGroup::new("teste-integracao", outcome.layers.clone());
@@ -130,7 +128,7 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
 
     // 5) Solid background mode also yields valid garbage-free .3so.
     let cfg_solid = draft_config(BackgroundMode::Solid([12, 34, 56]), 12);
-    let solid = generate(&img, &cfg_solid, None, &cancel, &mut |_| {});
+    let solid = generate(&img, &cfg_solid, &cancel, &mut |_| {});
     let solid_group = VinylGroup::new("solido", solid.layers.clone());
     let solid_bytes = encode_3so(&solid_group).unwrap();
     assert!(decode_3so(&solid_bytes).is_ok());
@@ -139,25 +137,4 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
     assert!(first.scale_x * first.scale_y > 1.0, "first layer should be a large background shape");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn gpu_backend_end_to_end_when_available() {
-    let ctx = match GpuContext::new_standalone() {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            eprintln!("pulando teste de GPU: {err}");
-            return;
-        }
-    };
-    let img = sample_image(80, 80);
-    let mut config = draft_config(BackgroundMode::Solid([16, 16, 24]), 20);
-    config.use_gpu = true;
-    let cancel = AtomicBool::new(false);
-    let outcome = generate(&img, &config, Some(&ctx), &cancel, &mut |_| {});
-    assert!(outcome.backend_used.starts_with("GPU"), "backend: {}", outcome.backend_used);
-    assert!(outcome.layers.len() >= 5);
-    assert!(outcome.layers.iter().all(|l| matches!(l.kind, ShapeKind::Square | ShapeKind::Circle | ShapeKind::Triangle | ShapeKind::RightTriangle)));
-    let group = VinylGroup::new("gpu", outcome.layers);
-    assert!(decode_3so(&encode_3so(&group).unwrap()).is_ok());
 }

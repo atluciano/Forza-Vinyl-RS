@@ -14,8 +14,8 @@
 //!   progressively smaller candidates around the highest-error pixels before
 //!   giving up, which avoids premature stops on logos and text.
 //!
-//! On the GPU path the random batch is scored by a wgpu compute shader (see
-//! `gpu.rs`); refinement and rescue always run on the CPU.
+//! On the CPU path the candidate batch is scored in parallel with rayon;
+//! refinement and rescue also run on the CPU.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use crate::target::{DEFAULT_EDGE_EMPHASIS, DEFAULT_SPILL_COST};
-use crate::gpu::{GpuContext, GpuScorer};
 use crate::model::{normalize_rotation, BackgroundMode, ShapeKind, ShapeLayer, HALF_CANVAS, NATIVE_SIZE};
 use crate::shapes::{contains_local, world_aabb};
 use crate::target::TargetCanvas;
@@ -71,7 +70,6 @@ impl QualityPreset {
                 candidates: 140,
                 refine_rounds: 1,
                 refine_trials: 12,
-                gpu_batch: 512,
                 rescue_rounds: 3,
                 rescue_batch: 192,
                 rescue_trials: 10,
@@ -81,7 +79,6 @@ impl QualityPreset {
                 candidates: 200,
                 refine_rounds: 2,
                 refine_trials: 14,
-                gpu_batch: 2048,
                 rescue_rounds: 4,
                 rescue_batch: 320,
                 rescue_trials: 12,
@@ -91,7 +88,6 @@ impl QualityPreset {
                 candidates: 260,
                 refine_rounds: 2,
                 refine_trials: 16,
-                gpu_batch: 4096,
                 rescue_rounds: 4,
                 rescue_batch: 448,
                 rescue_trials: 14,
@@ -103,7 +99,6 @@ impl QualityPreset {
                 candidates: 260,
                 refine_rounds: 2,
                 refine_trials: 16,
-                gpu_batch: 4096,
                 rescue_rounds: 4,
                 rescue_batch: 448,
                 rescue_trials: 14,
@@ -123,8 +118,6 @@ pub struct PresetParams {
     pub refine_rounds: u32,
     /// Mutations evaluated per refinement round.
     pub refine_trials: u32,
-    /// Random candidates per layer on the GPU path.
-    pub gpu_batch: u32,
     /// Rescue attempts when the main batch finds no improving shape.
     pub rescue_rounds: u32,
     /// Candidates per rescue attempt.
@@ -194,8 +187,6 @@ pub struct GenerationConfig {
     pub preset: QualityPreset,
     pub enabled: ShapeSelection,
     pub background: BackgroundMode,
-    /// Try to use the wgpu compute backend for the random candidate batch.
-    pub use_gpu: bool,
     /// How much contours / line art outweigh flat areas (0 disables).
     #[serde(default = "default_edge_emphasis")]
     pub edge_emphasis: f32,
@@ -247,7 +238,6 @@ impl GenerationConfig {
             preset: QualityPreset::Balanced,
             enabled: ShapeSelection::all(),
             background,
-            use_gpu: true,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
             compact: true,
@@ -329,7 +319,7 @@ impl CandidateScore {
     }
 }
 
-/// Mutable optimizer state at working resolution (shared with `gpu.rs`).
+/// Mutable optimizer state at working resolution.
 pub(crate) struct CanvasState {
     /// Current canvas RGB (0..255 as f32) per pixel.
     pub canvas: Vec<[f32; 3]>,
@@ -432,40 +422,28 @@ pub struct GenerationOutcome {
     pub shape_count_requested: usize,
     pub work_res: u32,
     pub backend_used: String,
-    pub gpu_error: Option<String>,
     /// Present when the compaction pass removed at least one layer.
     pub compaction: Option<CompactionStats>,
 }
 
-/// Alias kept for API symmetry with `BackendPreference` in the CLI/GUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BackendPreference {
-    Auto,
-    Cpu,
-    Gpu,
-}
-
 /// Runs the optimizer on `source` and returns the generated layers.
 ///
-/// * `gpu` – optional wgpu context (shared with egui when running in the GUI).
 /// * `cancel` – checked at every layer boundary; partial results are returned.
 /// * `on_progress` – called from the calling thread, throttled to ~15 Hz.
 pub fn generate(
     source: &RgbaImage,
     config: &GenerationConfig,
-    gpu: Option<&GpuContext>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> GenerationOutcome {
     let params = config.preset.params();
     let target = TargetCanvas::from_source(source, params.work_res, config.background, config.edge_emphasis);
-    run_generation(&target, config, gpu, cancel, on_progress)
+    run_generation(&target, config, cancel, on_progress)
 }
 
 fn run_generation(
     target: &TargetCanvas,
     config: &GenerationConfig,
-    gpu: Option<&GpuContext>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> GenerationOutcome {
@@ -498,19 +476,6 @@ fn run_generation(
         Vec::new()
     };
 
-    let mut gpu_error: Option<String> = None;
-    let mut gpu_scorer: Option<GpuScorer> = None;
-    let mut gpu_used = false;
-    if config.use_gpu {
-        match gpu {
-            Some(ctx) => match GpuScorer::new(&ctx.device, &ctx.queue, target, &state) {
-                Ok(scorer) => gpu_scorer = Some(scorer),
-                Err(err) => gpu_error = Some(err),
-            },
-            None => gpu_error = Some("nenhum dispositivo GPU foi inicializado".to_string()),
-        }
-    }
-
     let mut cancelled = false;
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
@@ -522,12 +487,8 @@ fn run_generation(
 
         sampler.rebuild(&state);
 
-        // 1) Random candidate batch (scored by the GPU when available).
-        let batch_n = if gpu_scorer.is_some() {
-            params.gpu_batch.max(1) as usize
-        } else {
-            params.candidates.max(1) as usize
-        };
+        // 1) Random candidate batch (scored in parallel on the CPU).
+        let batch_n = params.candidates.max(1) as usize;
         let mut cands: Vec<Candidate> = (0..batch_n)
             .map(|_| sampler.random_candidate(&mut rng, layer_idx, total))
             .collect();
@@ -568,26 +529,7 @@ fn run_generation(
             }
         }
 
-        let scores: Vec<CandidateScore> = if let Some(scorer) = gpu_scorer.as_mut() {
-            match scorer.score_batch(&cands) {
-                Ok(s) if s.len() == cands.len() => {
-                    gpu_used = true;
-                    s
-                }
-                Ok(_) => {
-                    gpu_error = Some("resposta inesperada da GPU".to_string());
-                    gpu_scorer = None;
-                    score_batch_cpu(target, &state, &cands)
-                }
-                Err(err) => {
-                    gpu_error = Some(err);
-                    gpu_scorer = None;
-                    score_batch_cpu(target, &state, &cands)
-                }
-            }
-        } else {
-            score_batch_cpu(target, &state, &cands)
-        };
+        let scores: Vec<CandidateScore> = score_batch_cpu(target, &state, &cands);
 
         let mut best: Option<(Candidate, CandidateScore)> = best_index(&scores).map(|i| (cands[i], scores[i]));
         if let Some((cand, score)) = best {
@@ -663,20 +605,10 @@ fn run_generation(
             skew: 0.0,
             color: best_score.color,
         };
-        let applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
+        let _applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
         layers.push(layer);
 
-        // 4) Keep the GPU copy of the canvas in sync (only the touched region).
-        if let Some(bbox) = applied {
-            if let Some(scorer) = gpu_scorer.as_mut() {
-                if let Err(err) = scorer.sync_region(target, &state, bbox.0, bbox.1, bbox.2, bbox.3) {
-                    gpu_error = Some(err);
-                    gpu_scorer = None;
-                }
-            }
-        }
-
-        // 5) Throttled progress report.
+        // 4) Throttled progress report.
         let done = layers.len();
         let now = Instant::now();
         if done == 1 || done == total || now.duration_since(last_report).as_millis() >= 60 {
@@ -717,21 +649,7 @@ fn run_generation(
     }
     let rmse = compaction.as_ref().map(|c| c.after_rmse).unwrap_or(before_rmse);
 
-    let backend_used = if gpu_used && gpu_error.is_none() {
-        format!("GPU (wgpu): {}", gpu.map(|g| g.adapter_name.as_str()).unwrap_or("desconhecida"))
-    } else if gpu_used {
-        format!(
-            "GPU (wgpu) + CPU — fallback após erro: {}",
-            gpu_error.as_deref().unwrap_or("desconhecido")
-        )
-    } else if config.use_gpu {
-        format!(
-            "CPU (rayon) — GPU indisponível: {}",
-            gpu_error.as_deref().unwrap_or("motivo desconhecido")
-        )
-    } else {
-        "CPU (rayon)".to_string()
-    };
+    let backend_used = "CPU (rayon)".to_string();
 
     GenerationOutcome {
         layers,
@@ -742,7 +660,6 @@ fn run_generation(
         shape_count_requested: total,
         work_res: target.width,
         backend_used,
-        gpu_error,
         compaction,
     }
 }
@@ -1030,7 +947,7 @@ impl<'a> Sampler<'a> {
         };
         let mut weights = [0.0f32; 4];
         for k in &enabled {
-            weights[k.gpu_code() as usize] = base[k.gpu_code() as usize];
+            weights[k.code() as usize] = base[k.code() as usize];
         }
         let paintable = (0..target.len() as u32).filter(|&i| target.opaque[i as usize]).collect();
         let h_min = (0.8 * target.px_size).max(0.8);
@@ -1062,13 +979,13 @@ impl<'a> Sampler<'a> {
     }
 
     fn pick_kind(&self, rng: &mut ChaCha8Rng) -> ShapeKind {
-        let total: f32 = self.enabled.iter().map(|k| self.weights[k.gpu_code() as usize]).sum();
+        let total: f32 = self.enabled.iter().map(|k| self.weights[k.code() as usize]).sum();
         if total <= 0.0 {
             return self.enabled[0];
         }
         let mut u = rng.gen::<f32>() * total;
         for k in &self.enabled {
-            let w = self.weights[k.gpu_code() as usize];
+            let w = self.weights[k.code() as usize];
             if u <= w {
                 return *k;
             }
@@ -1525,7 +1442,6 @@ mod tests {
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),
             background,
-            use_gpu: false,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
             compact: false,
@@ -1536,7 +1452,7 @@ mod tests {
 
     fn run(source: &RgbaImage, config: &GenerationConfig) -> GenerationOutcome {
         let cancel = AtomicBool::new(false);
-        generate(source, config, None, &cancel, &mut |_| {})
+        generate(source, config, &cancel, &mut |_| {})
     }
 
     #[test]
@@ -1590,7 +1506,7 @@ mod tests {
         let img = synthetic_image(48, 48);
         let config = draft_config(BackgroundMode::Solid([0, 0, 0]));
         let cancel = AtomicBool::new(true);
-        let out = generate(&img, &config, None, &cancel, &mut |_| {});
+        let out = generate(&img, &config, &cancel, &mut |_| {});
         assert!(out.cancelled);
         assert!(out.layers.is_empty());
         assert!(!out.completed);
@@ -1618,7 +1534,7 @@ mod tests {
         let config = draft_config(BackgroundMode::Solid([0, 0, 0]));
         let cancel = AtomicBool::new(false);
         let mut reports = Vec::new();
-        let out = generate(&img, &config, None, &cancel, &mut |p| reports.push((p.done, p.rmse, p.snapshot.len())));
+        let out = generate(&img, &config, &cancel, &mut |p| reports.push((p.done, p.rmse, p.snapshot.len())));
         assert!(!reports.is_empty());
         let last = reports.last().unwrap();
         assert_eq!(last.0, out.layers.len());
@@ -1716,7 +1632,6 @@ mod tests {
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),
             background: BackgroundMode::Solid([15, 15, 15]),
-            use_gpu: false,
             edge_emphasis: DEFAULT_EDGE_EMPHASIS,
             smooth_bias: true,
             compact,

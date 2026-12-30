@@ -76,8 +76,8 @@ impl ShapeKind {
         }
     }
 
-    /// Stable code used by the GPU buffers.
-    pub fn gpu_code(self) -> u32 {
+    /// Stable compact code (0..3) for hashing and deduplication.
+    pub fn code(self) -> u32 {
         match self {
             ShapeKind::Square => 0,
             ShapeKind::Circle => 1,
