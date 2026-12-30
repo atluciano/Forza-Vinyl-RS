@@ -188,8 +188,6 @@ struct PersistedSettings {
     #[serde(default)]
     shape_count: Option<usize>,
     #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
     preset: Option<QualityPreset>,
     #[serde(default)]
     bg_mode: Option<String>,
@@ -217,7 +215,6 @@ struct PersistedSettings {
 
 struct UiConfig {
     shape_count: usize,
-    seed: u64,
     preset: QualityPreset,
     enabled: ShapeSelection,
     bg_mode: BgMode,
@@ -246,7 +243,6 @@ struct Actions {
     open_image: bool,
     generate: bool,
     cancel: bool,
-    random_seed: bool,
     save_3so: bool,
     save_preview: bool,
     save_json: bool,
@@ -289,7 +285,6 @@ impl ForzaVinylApp {
         let persisted = load_persisted_settings();
         let config = UiConfig {
             shape_count: persisted.shape_count.unwrap_or(1500).clamp(1, MAX_SHAPES),
-            seed: persisted.seed.unwrap_or(42),
             preset: persisted.preset.unwrap_or(QualityPreset::Balanced),
             enabled: persisted.enabled.unwrap_or_else(ShapeSelection::all),
             bg_mode: match persisted.bg_mode.as_deref() {
@@ -353,7 +348,6 @@ impl ForzaVinylApp {
             fls_exe: self.fls_exe.as_ref().map(|p| p.to_string_lossy().to_string()),
             last_dir: self.last_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
             shape_count: Some(self.config.shape_count),
-            seed: Some(self.config.seed),
             preset: Some(self.config.preset),
             bg_mode: Some(match self.config.bg_mode {
                 BgMode::Transparent => "transparent".to_string(),
@@ -392,7 +386,6 @@ impl ForzaVinylApp {
         }
         GenerationConfig {
             shape_count: self.config.shape_count.clamp(1, MAX_SHAPES),
-            seed: self.config.seed,
             preset: self.config.preset,
             enabled,
             background: self.config.background(),
@@ -407,9 +400,8 @@ impl ForzaVinylApp {
     fn config_fingerprint(config: &GenerationConfig) -> u64 {
         let mut h = DefaultHasher::new();
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
             config.shape_count,
-            config.seed,
             config.preset,
             config.enabled,
             config.background,
@@ -771,7 +763,6 @@ impl ForzaVinylApp {
         let meta = ShapesMeta {
             source_name: result.source_name.clone(),
             preset: format!("{:?}", result.config.preset).to_lowercase(),
-            seed: result.config.seed,
             shape_count_requested: result.requested,
             elapsed_ms: result.elapsed_ms,
             rmse: result.rmse,
@@ -826,13 +817,6 @@ impl ForzaVinylApp {
     fn handle_actions(&mut self, actions: Actions, ctx: &egui::Context) {
         if actions.open_image {
             self.pick_and_load_image(ctx);
-        }
-        if actions.random_seed {
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            self.config.seed = (t ^ (t >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFFFF_FFFF;
         }
         if actions.generate {
             self.start_generation(ctx);
@@ -1112,14 +1096,6 @@ impl ForzaVinylApp {
                                     .clamping(egui::SliderClamping::Always),
                             );
                             ui.label(RichText::new(format!("{}", self.config.shape_count)).strong().color(ACCENT_SOFT));
-                        });
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Seed");
-                            ui.add(egui::DragValue::new(&mut self.config.seed).speed(1.0));
-                            if ui.button("Aleatória").clicked() {
-                                actions.random_seed = true;
-                            }
                         });
 
                         ui.add_space(6.0);

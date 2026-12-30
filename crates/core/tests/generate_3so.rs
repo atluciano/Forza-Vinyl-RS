@@ -35,7 +35,6 @@ fn sample_image(w: u32, h: u32) -> RgbaImage {
 fn draft_config(background: BackgroundMode, shapes: usize) -> GenerationConfig {
     GenerationConfig {
         shape_count: shapes,
-        seed: 99,
         preset: QualityPreset::Draft,
         enabled: ShapeSelection::all(),
         background,
@@ -114,7 +113,6 @@ fn pipeline_writes_gzip_3so_with_matching_layers() {
     let meta = ShapesMeta {
         source_name: "sample.png".into(),
         preset: "draft".into(),
-        seed: config.seed,
         shape_count_requested: 36,
         elapsed_ms: outcome.elapsed_ms,
         rmse: outcome.rmse,

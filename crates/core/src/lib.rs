@@ -11,6 +11,7 @@ pub mod fls;
 pub mod generator;
 pub mod model;
 pub mod native;
+mod proposer;
 pub mod raster;
 pub mod shapes;
 mod simd_score;

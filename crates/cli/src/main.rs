@@ -66,9 +66,6 @@ struct GenerateArgs {
     /// Number of vinyl layers (1-3000)
     #[arg(long, default_value_t = 1500)]
     shapes: usize,
-    /// Random seed (same seed = same result)
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
     /// Quality preset
     #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
     preset: PresetArg,
@@ -192,7 +189,6 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let params = preset.params();
     let config = GenerationConfig {
         shape_count: args.shapes,
-        seed: args.seed,
         preset,
         enabled,
         background,
@@ -204,7 +200,7 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "Imagem: {} ({}x{}) | canvas {}x{} | {} formas | preset {:?} | seed {} | fundo {:?}",
+        "Imagem: {} ({}x{}) | canvas {}x{} | {} formas | preset {:?} | fundo {:?}",
         args.input.display(),
         source.width(),
         source.height(),
@@ -212,7 +208,6 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
         params.work_res,
         config.effective_shape_count(),
         preset,
-        args.seed,
         background
     );
 
@@ -251,7 +246,6 @@ fn cmd_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let meta = ShapesMeta {
         source_name: args.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
         preset: format!("{preset:?}").to_lowercase(),
-        seed: args.seed,
         shape_count_requested: config.effective_shape_count(),
         elapsed_ms: outcome.elapsed_ms,
         rmse: outcome.rmse,

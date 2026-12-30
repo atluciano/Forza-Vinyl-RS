@@ -1,34 +1,36 @@
-//! Geometrize-style optimizer: rebuilds an image with opaque native Forza
-//! shapes, back-to-front.
+//! Deterministic discrete geometrizer: rebuilds an image with opaque native
+//! Forza shapes, back-to-front.
 //!
-//! Each layer runs a randomized search (many candidate shapes scored in
-//! parallel) followed by a short local refinement of the best candidate. The
-//! scoring is exact for the current canvas and is **weighted**:
+//! Each layer runs a fully deterministic, backend-invariant search:
 //!
+//! * a multi-scale 2D error pyramid (`proposer.rs`) locates the highest-error
+//!   regions and fits local 2D PCA ellipses/rectangles/triangles to them;
+//! * an AABB-invalidated cache scores structure-aware target primitives
+//!   (`structure.rs`) without re-evaluating unaffected shapes;
 //! * paintable pixels carry an importance weight (contours / line art weigh
 //!   more than flat areas) so the shape budget goes to structure instead of
 //!   mosaicking smooth regions;
 //! * transparent pixels carry a per-pixel spill cost that shrinks near the
 //!   anti-aliased silhouette, so shapes can still refine edges;
-//! * if no random candidate improves the canvas, a **rescue phase** tries
-//!   progressively smaller candidates around the highest-error pixels before
-//!   giving up, which avoids premature stops on logos and text.
+//! * the winning candidate is refined with a deterministic Hooke-Jeeves
+//!   pattern search;
+//! * if no main candidate improves the canvas, a deterministic rescue pass
+//!   targets the highest-error pixels with progressively smaller shapes.
 //!
-//! On the CPU path the candidate batch is scored in parallel with rayon;
-//! refinement and rescue also run on the CPU.
+//! Both scoring and refinement run deterministically on the CPU (Rayon +
+//! AVX2/FMA) and produce bit-identical layers and RMSE across runs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use crate::target::{DEFAULT_EDGE_EMPHASIS, DEFAULT_SPILL_COST};
 use crate::model::{normalize_rotation, BackgroundMode, ShapeKind, ShapeLayer, HALF_CANVAS, NATIVE_SIZE};
+use crate::proposer::DeterministicProposer;
 use crate::shapes::ShapeScanline;
 use crate::target::TargetCanvas;
 
@@ -58,8 +60,8 @@ impl QualityPreset {
         match self {
             QualityPreset::Draft => "Rascunho (rápido)",
             QualityPreset::Balanced => "Equilibrado",
-            QualityPreset::High => "Alta qualidade (lento)",
-            QualityPreset::Ultra => "Ultra 1024 (muito lento)",
+            QualityPreset::High => "Alta qualidade",
+            QualityPreset::Ultra => "Ultra 1024",
         }
     }
 
@@ -67,63 +69,49 @@ impl QualityPreset {
         match self {
             QualityPreset::Draft => PresetParams {
                 work_res: 192,
-                candidates: 140,
-                refine_rounds: 1,
-                refine_trials: 12,
+                hotspots: &[6, 5, 4, 3],
+                refine_rounds: 4,
                 rescue_rounds: 3,
-                rescue_batch: 192,
-                rescue_trials: 10,
+                rescue_refine_rounds: 2,
             },
             QualityPreset::Balanced => PresetParams {
                 work_res: 384,
-                candidates: 200,
-                refine_rounds: 2,
-                refine_trials: 14,
-                rescue_rounds: 4,
-                rescue_batch: 320,
-                rescue_trials: 12,
+                hotspots: &[8, 7, 6, 5, 4],
+                refine_rounds: 5,
+                rescue_rounds: 3,
+                rescue_refine_rounds: 3,
             },
             QualityPreset::High => PresetParams {
                 work_res: 512,
-                candidates: 260,
-                refine_rounds: 2,
-                refine_trials: 16,
-                rescue_rounds: 4,
-                rescue_batch: 448,
-                rescue_trials: 14,
+                hotspots: &[10, 9, 8, 6, 5],
+                refine_rounds: 6,
+                rescue_rounds: 3,
+                rescue_refine_rounds: 3,
             },
-            // 1024x1024 working grid: ~4x the pixels of High (roughly 4x slower),
-            // enough to keep full source resolution for ~1000 px wide artwork.
             QualityPreset::Ultra => PresetParams {
                 work_res: 1024,
-                candidates: 260,
-                refine_rounds: 2,
-                refine_trials: 16,
-                rescue_rounds: 4,
-                rescue_batch: 448,
-                rescue_trials: 14,
+                hotspots: &[10, 9, 8, 7, 6, 4],
+                refine_rounds: 6,
+                rescue_rounds: 3,
+                rescue_refine_rounds: 3,
             },
         }
     }
 }
 
-/// Numeric parameters derived from a [`QualityPreset`].
+/// Numeric parameters derived from a [`QualityPreset`] (identical on CPU and GPU).
 #[derive(Debug, Clone, Copy)]
 pub struct PresetParams {
     /// Working resolution of the optimizer (square).
     pub work_res: u32,
-    /// Random candidates per layer on the CPU path.
-    pub candidates: u32,
-    /// Local refinement rounds around the best candidate.
+    /// Spatially separated hotspots selected per pyramid scale (fine to coarse).
+    pub hotspots: &'static [usize],
+    /// Deterministic Pattern Search refinement rounds around the best candidate.
     pub refine_rounds: u32,
-    /// Mutations evaluated per refinement round.
-    pub refine_trials: u32,
-    /// Rescue attempts when the main batch finds no improving shape.
+    /// Deterministic rescue attempts when the main batch finds no improving shape.
     pub rescue_rounds: u32,
-    /// Candidates per rescue attempt.
-    pub rescue_batch: u32,
-    /// Refinement mutations per rescue attempt.
-    pub rescue_trials: u32,
+    /// Pattern Search refinement rounds applied to a winning rescue candidate.
+    pub rescue_refine_rounds: u32,
 }
 
 /// Which native primitives the optimizer may use.
@@ -183,7 +171,6 @@ impl ShapeSelection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationConfig {
     pub shape_count: usize,
-    pub seed: u64,
     pub preset: QualityPreset,
     pub enabled: ShapeSelection,
     pub background: BackgroundMode,
@@ -234,7 +221,6 @@ impl GenerationConfig {
     pub fn new(background: BackgroundMode) -> Self {
         Self {
             shape_count: 1500,
-            seed: 42,
             preset: QualityPreset::Balanced,
             enabled: ShapeSelection::all(),
             background,
@@ -432,6 +418,15 @@ pub struct GenerationOutcome {
     pub compaction: Option<CompactionStats>,
 }
 
+/// A structure-aware candidate paired with its pixel-space AABB and cached score.
+struct CachedStructured {
+    cand: Candidate,
+    /// Exclusive pixel-space AABB `(x0, y0, x1, y1)`.
+    bbox: (u32, u32, u32, u32),
+    score: CandidateScore,
+    dirty: bool,
+}
+
 /// Runs the optimizer on `source` and returns the generated layers.
 ///
 /// * `cancel` – checked at every layer boundary; partial results are returned.
@@ -470,14 +465,42 @@ fn run_generation(
     let initial_energy_raw = state.energy;
     let initial_energy = initial_energy_raw.max(1e-9);
     let mut layers: Vec<ShapeLayer> = Vec::with_capacity(total);
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut sampler = Sampler::new(target, enabled.clone(), config.smooth_bias);
-    // Structure-aware candidates derived from the target image (rectangles for
-    // bars/blocks, ellipses for round shapes, triangles for slanted shapes).
-    let structured: Vec<Candidate> = if config.structured {
+
+    let mut proposer = DeterministicProposer::new(
+        target.width as usize,
+        target.height as usize,
+        enabled.clone(),
+        config.smooth_bias,
+    );
+    proposer.rebuild_all(target, &state);
+
+    // Structure-aware candidates derived from the target image with pixel-space
+    // AABB invalidation caching: every layer sees 100% of the pool while only
+    // re-scoring entries whose AABB intersects the newly painted region.
+    let mut structured: Vec<CachedStructured> = if config.structured {
         crate::structure::build_structured_candidates(target)
             .into_iter()
             .filter(|c| enabled.contains(&c.kind))
+            .filter_map(|cand| {
+                let scan = ShapeScanline::new(
+                    cand.kind,
+                    cand.x,
+                    cand.y,
+                    cand.scale_x,
+                    cand.scale_y,
+                    cand.rotation,
+                    0.0,
+                    target.width,
+                    target.height,
+                    target.px_size,
+                )?;
+                Some(CachedStructured {
+                    cand,
+                    bbox: (scan.x0 as u32, scan.y0 as u32, scan.x1 as u32, scan.y1 as u32),
+                    score: CandidateScore::invalid(0),
+                    dirty: true,
+                })
+            })
             .collect()
     } else {
         Vec::new()
@@ -487,15 +510,13 @@ fn run_generation(
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
     // Reusable scratch buffers across layers (zero per-layer heap churn).
-    let max_batch = (params.candidates as usize) + 97;
-    let mut cands: Vec<Candidate> = Vec::with_capacity(max_batch);
-    let mut scores: Vec<CandidateScore> = Vec::with_capacity(max_batch);
-    let mut rcands: Vec<Candidate> = Vec::with_capacity(params.rescue_batch as usize);
-    let mut rscores: Vec<CandidateScore> = Vec::with_capacity(params.rescue_batch as usize);
-    let mut mutants: Vec<Candidate> = Vec::with_capacity(params.refine_trials.max(params.rescue_trials) as usize);
-    let mut m_scores: Vec<CandidateScore> = Vec::with_capacity(params.refine_trials.max(params.rescue_trials) as usize);
-
-    sampler.rebuild_all(&state);
+    let mut cands: Vec<Candidate> = Vec::with_capacity(512 + structured.len());
+    let mut scores: Vec<CandidateScore> = Vec::with_capacity(512 + structured.len());
+    let mut dirty_struct_idx: Vec<usize> = Vec::with_capacity(structured.len());
+    let mut rcands: Vec<Candidate> = Vec::with_capacity(512);
+    let mut rscores: Vec<CandidateScore> = Vec::with_capacity(512);
+    let mut mutants: Vec<Candidate> = Vec::with_capacity(12);
+    let mut m_scores: Vec<CandidateScore> = Vec::with_capacity(12);
 
     'layers: for layer_idx in 0..total {
         if cancel.load(Ordering::Relaxed) {
@@ -503,111 +524,90 @@ fn run_generation(
             break;
         }
 
-        // 1) Random candidate batch (scored in parallel on the CPU).
-        let batch_n = params.candidates.max(1) as usize;
-        let layer_params = sampler.layer_params(layer_idx, total);
-        cands.clear();
-        for _ in 0..batch_n {
-            cands.push(sampler.random_candidate(&mut rng, layer_params));
-        }
-        if layer_idx == 0 && !target.background.is_transparent() {
-            // Deterministic full-canvas seed for solid backgrounds (only using
-            // an enabled primitive: square if possible, otherwise circle).
-            let seed_kind = if enabled.contains(&ShapeKind::Square) {
-                Some(ShapeKind::Square)
-            } else if enabled.contains(&ShapeKind::Circle) {
-                Some(ShapeKind::Circle)
-            } else {
-                None
-            };
-            if let Some(kind) = seed_kind {
-                cands.push(Candidate {
-                    kind,
-                    x: 0.0,
-                    y: 0.0,
-                    scale_x: 2.0,
-                    scale_y: 2.0,
-                    rotation: 0.0,
-                });
-            }
-        }
-        // Inject structure-aware candidates: the 48 largest every layer plus a
-        // rotating window over the rest so every structured proposal is scored
-        // periodically without bloating each batch.
-        if !structured.is_empty() {
-            let always = 48.min(structured.len());
-            cands.extend_from_slice(&structured[..always]);
-            let rest = structured.len() - always;
-            if rest > 0 {
-                let take = 48.min(rest);
-                let start = layer_idx.wrapping_mul(37) % rest;
-                for k in 0..take {
-                    cands.push(structured[always + (start + k) % rest]);
-                }
-            }
-        }
+        // 1) Deterministic multi-scale PCA candidate proposals (identical on CPU and GPU).
+        proposer.propose(target, &state, params.hotspots, layer_idx, &mut cands);
+        let n_proposed = cands.len();
 
+        // Append only dirty structured candidates so a single batch evaluates both.
+        dirty_struct_idx.clear();
+        for (si, entry) in structured.iter().enumerate() {
+            if entry.dirty {
+                dirty_struct_idx.push(si);
+                cands.push(entry.cand);
+            }
+        }
         score_batch_cpu_into(target, &state, &cands, &mut scores);
 
-        let mut best: Option<(Candidate, CandidateScore)> = best_index(&scores).map(|i| (cands[i], scores[i]));
-        if let Some((cand, score)) = best {
-            if !(score.gain > 0.0) {
-                best = None;
-            } else {
-                // 2) Local refinement on the CPU.
-                let (rc, rs) = refine_candidate(
-                    &mut rng,
-                    target,
-                    &state,
-                    cand,
-                    score,
-                    params.refine_rounds,
-                    params.refine_trials,
-                    &mut mutants,
-                    &mut m_scores,
-                );
-                best = Some((rc, rs));
-            }
+        // Update cached structured scores for all dirty entries evaluated this layer.
+        for (k, &si) in dirty_struct_idx.iter().enumerate() {
+            structured[si].score = scores[n_proposed + k];
+            structured[si].dirty = false;
         }
 
-        // 2b) Rescue phase: no random candidate improved the canvas. Try
-        // progressively smaller candidates around high-error pixels before
-        // giving up, so small details (text, outlines) still get refined.
+        // Select the global winner across proposed (order 0..n_proposed) and all
+        // structured candidates (order n_proposed..), breaking exact ties by order.
+        let mut best: Option<(usize, Candidate, CandidateScore)> = None;
+        let consider = |best: &mut Option<(usize, Candidate, CandidateScore)>,
+                        order: usize,
+                        cand: Candidate,
+                        score: CandidateScore| {
+            if score.covered == 0 || !score.gain.is_finite() || !(score.gain > 0.0) {
+                return;
+            }
+            match *best {
+                None => *best = Some((order, cand, score)),
+                Some((b_ord, _, b_sc))
+                    if score.gain > b_sc.gain
+                        || (score.gain == b_sc.gain && order < b_ord) =>
+                {
+                    *best = Some((order, cand, score));
+                }
+                _ => {}
+            }
+        };
+
+        for pi in 0..n_proposed {
+            consider(&mut best, pi, cands[pi], scores[pi]);
+        }
+        for (si, entry) in structured.iter().enumerate() {
+            consider(&mut best, n_proposed + si, entry.cand, entry.score);
+        }
+
+        let mut best: Option<(Candidate, CandidateScore)> = best.map(|(_, c, s)| {
+            // 2) Deterministic Pattern Search (Hooke-Jeeves) refinement on CPU.
+            refine_candidate(
+                target,
+                &state,
+                c,
+                s,
+                params.refine_rounds,
+                &mut mutants,
+                &mut m_scores,
+            )
+        });
+
+        // 2b) Deterministic rescue phase: when no main/structured candidate
+        // improves the canvas, plant fine micro-shapes on the highest-error
+        // pixels (text strokes, thin outlines, small details).
         if best.is_none() {
-            let caps = [22.0f32, 11.0, 5.5, 2.8, 1.8];
             for attempt in 0..params.rescue_rounds.max(1) {
-                let r_cap = caps[(attempt as usize).min(caps.len() - 1)];
-                rcands.clear();
-                for _ in 0..params.rescue_batch.max(1) as usize {
-                    rcands.push(sampler.rescue_candidate(&mut rng, r_cap));
+                proposer.rescue_candidates(target, &state, attempt, &mut rcands);
+                if rcands.is_empty() {
+                    break;
                 }
                 score_batch_cpu_into(target, &state, &rcands, &mut rscores);
                 if let Some(bi) = best_index(&rscores) {
                     let (rc, rs) = refine_candidate(
-                        &mut rng,
                         target,
                         &state,
                         rcands[bi],
                         rscores[bi],
-                        1,
-                        params.rescue_trials,
+                        params.rescue_refine_rounds,
                         &mut mutants,
                         &mut m_scores,
                     );
                     best = Some((rc, rs));
                     break;
-                }
-            }
-        }
-
-        // 2c) Last resort: tiny shapes planted on the highest weighted-error
-        // pixels (text strokes, contour notches, small details).
-        if best.is_none() {
-            let micro = sampler.micro_candidates(&state, 8);
-            if !micro.is_empty() {
-                score_batch_cpu_into(target, &state, &micro, &mut rscores);
-                if let Some(bi) = best_index(&rscores) {
-                    best = Some((micro[bi], rscores[bi]));
                 }
             }
         }
@@ -631,9 +631,25 @@ fn run_generation(
         let applied = apply_candidate(target, &mut state, &best_cand, best_score.color);
         layers.push(layer);
 
-        // 4) Keep the sampler in sync (only the touched region).
+        // 4) Incrementally update the error pyramid, structured AABB cache and GPU buffers.
         if let Some(bbox) = applied {
-            sampler.update_rows(&state, bbox.1 as usize, bbox.3 as usize);
+            proposer.update_bbox(
+                target,
+                &state,
+                bbox.0 as usize,
+                bbox.1 as usize,
+                bbox.2 as usize,
+                bbox.3 as usize,
+            );
+            for entry in &mut structured {
+                if entry.bbox.0 < bbox.2
+                    && entry.bbox.2 > bbox.0
+                    && entry.bbox.1 < bbox.3
+                    && entry.bbox.3 > bbox.1
+                {
+                    entry.dirty = true;
+                }
+            }
         }
 
         // 5) Throttled progress report.
@@ -965,411 +981,127 @@ pub(crate) fn build_snapshot(target: &TargetCanvas, state: &CanvasState) -> Vec<
 /// dispatching to Rayon (avoids thread wakeup/barrier overhead on small shapes).
 const REFINE_PAR_PIXEL_THRESHOLD: f32 = 131_072.0;
 
-/// Local refinement around a promising candidate (adaptive CPU serial/parallel).
-#[allow(clippy::too_many_arguments)]
+/// Deterministic Hooke-Jeeves Pattern Search refinement around a promising candidate.
+///
+/// Each round evaluates 8-10 deterministic axis neighbors (`x ± step_pos`,
+/// `y ± step_pos`, `scale_x * exp(±step_scale)`, `scale_y * exp(±step_scale)`,
+/// and `rotation ± step_rot` unless the shape is an isotropic circle). When a
+/// neighbor improves the gain, an extrapolated pattern move along the winning
+/// direction is tested; otherwise all step sizes are halved.
 fn refine_candidate(
-    rng: &mut ChaCha8Rng,
     target: &TargetCanvas,
     state: &CanvasState,
     base: Candidate,
     base_score: CandidateScore,
     rounds: u32,
-    trials: u32,
     mutants: &mut Vec<Candidate>,
     m_scores: &mut Vec<CandidateScore>,
 ) -> (Candidate, CandidateScore) {
     let mut best_cand = base;
     let mut best_score = base_score;
     let rounds_n = rounds.max(1);
-    let trials_n = trials.max(1) as usize;
-    let inv_px = 1.0 / target.px_size;
+    let px_size = target.px_size;
+    let inv_px = 1.0 / px_size;
     let max_w = target.width as f32;
     let max_h = target.height as f32;
-    for round in 0..rounds_n {
-        mutants.clear();
-        for _ in 0..trials_n {
-            mutants.push(mutate_candidate(rng, &best_cand, round, rounds_n, target.px_size));
+
+    let min_dim = (best_cand.scale_x.min(best_cand.scale_y) * NATIVE_SIZE).max(px_size);
+    let mut step_pos = (2.0 * px_size).max(0.06 * min_dim);
+    let mut step_scale = 0.14f32;
+    let mut step_rot = 8.0f32;
+    let min_step_pos = 0.25 * px_size;
+
+    const POS_LIMIT: f32 = HALF_CANVAS + 16.0;
+
+    for _round in 0..rounds_n {
+        if step_pos < min_step_pos && step_scale < 0.015 {
+            break;
         }
-        let est_w = (best_cand.scale_x * NATIVE_SIZE * inv_px).min(max_w);
-        let est_h = (best_cand.scale_y * NATIVE_SIZE * inv_px).min(max_h);
-        let est_work = est_w * est_h * trials_n as f32;
+        mutants.clear();
+        let c = best_cand;
+
+        let mut push_pos = |dx: f32, dy: f32| {
+            let mut m = c;
+            m.x = (m.x + dx).clamp(-POS_LIMIT, POS_LIMIT);
+            m.y = (m.y + dy).clamp(-POS_LIMIT, POS_LIMIT);
+            mutants.push(m);
+        };
+        push_pos(step_pos, 0.0);
+        push_pos(-step_pos, 0.0);
+        push_pos(0.0, step_pos);
+        push_pos(0.0, -step_pos);
+
+        let scale_up = step_scale.exp();
+        let scale_dn = (-step_scale).exp();
+        {
+            let mut m = c;
+            m.scale_x = (m.scale_x * scale_up).clamp(0.004, 4.0);
+            mutants.push(m);
+            let mut m = c;
+            m.scale_x = (m.scale_x * scale_dn).clamp(0.004, 4.0);
+            mutants.push(m);
+            let mut m = c;
+            m.scale_y = (m.scale_y * scale_up).clamp(0.004, 4.0);
+            mutants.push(m);
+            let mut m = c;
+            m.scale_y = (m.scale_y * scale_dn).clamp(0.004, 4.0);
+            mutants.push(m);
+        }
+
+        let is_isotropic_circle =
+            c.kind == ShapeKind::Circle && (c.scale_x - c.scale_y).abs() < 1e-3;
+        if !is_isotropic_circle {
+            let mut m = c;
+            m.rotation = normalize_rotation(m.rotation + step_rot);
+            mutants.push(m);
+            let mut m = c;
+            m.rotation = normalize_rotation(m.rotation - step_rot);
+            mutants.push(m);
+        }
+
+        let est_w = (c.scale_x * NATIVE_SIZE * inv_px).min(max_w);
+        let est_h = (c.scale_y * NATIVE_SIZE * inv_px).min(max_h);
+        let est_work = est_w * est_h * mutants.len() as f32;
         if est_work < REFINE_PAR_PIXEL_THRESHOLD {
             score_batch_cpu_serial_into(target, state, mutants, m_scores);
         } else {
             score_batch_cpu_into(target, state, mutants, m_scores);
         }
+
         if let Some(mi) = best_index(m_scores) {
             if m_scores[mi].gain > best_score.gain + 1e-3 {
-                best_cand = mutants[mi];
+                let old = best_cand;
+                let new = mutants[mi];
+                best_cand = new;
                 best_score = m_scores[mi];
+
+                // Hooke-Jeeves pattern move: extrapolate along the winning step.
+                let drot = ((new.rotation - old.rotation + 540.0) % 360.0) - 180.0;
+                let extrap = Candidate {
+                    kind: new.kind,
+                    x: (new.x + (new.x - old.x)).clamp(-POS_LIMIT, POS_LIMIT),
+                    y: (new.y + (new.y - old.y)).clamp(-POS_LIMIT, POS_LIMIT),
+                    scale_x: (new.scale_x * (new.scale_x / old.scale_x)).clamp(0.004, 4.0),
+                    scale_y: (new.scale_y * (new.scale_y / old.scale_y)).clamp(0.004, 4.0),
+                    rotation: normalize_rotation(new.rotation + drot),
+                };
+                let extrap_score = score_candidate_cpu(target, state, &extrap);
+                if extrap_score.covered > 0
+                    && extrap_score.gain.is_finite()
+                    && extrap_score.gain > best_score.gain + 1e-3
+                {
+                    best_cand = extrap;
+                    best_score = extrap_score;
+                }
+                continue;
             }
         }
+
+        step_pos *= 0.5;
+        step_scale *= 0.5;
+        step_rot *= 0.5;
     }
     (best_cand, best_score)
-}
-
-/// Per-layer hoisted sampling parameters.
-#[derive(Clone, Copy)]
-struct LayerSampleParams {
-    ln_ramp_diff: f32,
-}
-
-/// Candidate sampler with hierarchical 2-level weighted pixel selection.
-struct Sampler<'a> {
-    target: &'a TargetCanvas,
-    enabled: Vec<ShapeKind>,
-    kind_weights: [(ShapeKind, f32); 4],
-    kind_count: usize,
-    kind_total: f32,
-    width: usize,
-    height: usize,
-    row_sums: Vec<f64>,
-    row_cum: Vec<f64>,
-    row_prefix: Vec<f64>,
-    total_err: f64,
-    paintable: Vec<u32>,
-    /// Smallest half-extent (world units) a candidate can have.
-    h_min: f32,
-    ln_h_min: f32,
-    ln_12_diff: f32,
-    ln_105_diff: f32,
-    smooth_bias: bool,
-}
-
-impl<'a> Sampler<'a> {
-    fn new(target: &'a TargetCanvas, enabled: Vec<ShapeKind>, smooth_bias: bool) -> Self {
-        let base = if smooth_bias {
-            [0.32f32, 0.46, 0.16, 0.06]
-        } else {
-            [0.28f32, 0.34, 0.24, 0.14]
-        };
-        let mut kind_weights = [(ShapeKind::Square, 0.0f32); 4];
-        let mut kind_total = 0.0f32;
-        let kind_count = enabled.len().min(4);
-        for (i, &k) in enabled.iter().take(4).enumerate() {
-            let w = base[k.code() as usize];
-            kind_weights[i] = (k, w);
-            kind_total += w;
-        }
-        let paintable = (0..target.len() as u32)
-            .filter(|&i| target.opaque[i as usize])
-            .collect();
-        let h_min = (0.8 * target.px_size).max(0.8);
-        let ln_h_min = h_min.ln();
-        let min_cap = h_min * 1.5;
-        let ln_12_diff = 12.0f32.max(min_cap).ln() - ln_h_min;
-        let ln_105_diff = 105.0f32.max(min_cap).ln() - ln_h_min;
-        let width = target.width as usize;
-        let height = target.height as usize;
-        Self {
-            target,
-            enabled,
-            kind_weights,
-            kind_count,
-            kind_total,
-            width,
-            height,
-            row_sums: vec![0.0; height],
-            row_cum: vec![0.0; height],
-            row_prefix: vec![0.0; target.len()],
-            total_err: 0.0,
-            paintable,
-            h_min,
-            ln_h_min,
-            ln_12_diff,
-            ln_105_diff,
-            smooth_bias,
-        }
-    }
-
-    #[inline]
-    fn rebuild_row(&mut self, state: &CanvasState, y: usize, is_trans: bool) {
-        let row_start = y * self.width;
-        let row_end = row_start + self.width;
-        let prefix = &mut self.row_prefix[row_start..row_end];
-        let err = if is_trans {
-            &state.err_opaque[row_start..row_end]
-        } else {
-            &state.err[row_start..row_end]
-        };
-        let mut running = 0.0f64;
-        for x in 0..self.width {
-            let e = err[x];
-            if e > 0.0 && e.is_finite() {
-                running += e as f64;
-            }
-            prefix[x] = running;
-        }
-        self.row_sums[y] = running;
-    }
-
-    #[inline]
-    fn recompute_row_cum(&mut self) {
-        let mut running = 0.0f64;
-        for y in 0..self.height {
-            running += self.row_sums[y];
-            self.row_cum[y] = running;
-        }
-        self.total_err = running;
-    }
-
-    fn rebuild_all(&mut self, state: &CanvasState) {
-        let is_trans = self.target.background.is_transparent();
-        for y in 0..self.height {
-            self.rebuild_row(state, y, is_trans);
-        }
-        self.recompute_row_cum();
-    }
-
-    fn update_rows(&mut self, state: &CanvasState, y0: usize, y1: usize) {
-        let is_trans = self.target.background.is_transparent();
-        let y_end = y1.min(self.height);
-        for y in y0..y_end {
-            self.rebuild_row(state, y, is_trans);
-        }
-        self.recompute_row_cum();
-    }
-
-    #[inline]
-    fn layer_params(&self, layer: usize, total: usize) -> LayerSampleParams {
-        let p = if total > 1 {
-            layer as f32 / (total - 1) as f32
-        } else {
-            0.0
-        };
-        let ramp = p.powf(0.7);
-        let r_cap_ramp = (105.0 + (11.0 - 105.0) * ramp).max(self.h_min * 1.5);
-        LayerSampleParams {
-            ln_ramp_diff: r_cap_ramp.ln() - self.ln_h_min,
-        }
-    }
-
-    #[inline]
-    fn pick_kind(&self, rng: &mut ChaCha8Rng) -> ShapeKind {
-        if self.kind_total <= 0.0 {
-            return self.kind_weights[0].0;
-        }
-        let mut u = rng.gen::<f32>() * self.kind_total;
-        for i in 0..self.kind_count {
-            let (k, w) = self.kind_weights[i];
-            if u <= w {
-                return k;
-            }
-            u -= w;
-        }
-        self.kind_weights[self.kind_count - 1].0
-    }
-
-    #[inline]
-    fn sample_weighted_xy(&self, rng: &mut ChaCha8Rng) -> Option<(u32, u32)> {
-        if self.total_err <= 0.0 || self.paintable.is_empty() {
-            return None;
-        }
-        let u = rng.gen::<f64>() * self.total_err;
-        let y = self
-            .row_cum
-            .partition_point(|&v| v <= u)
-            .min(self.height - 1);
-        let prev = if y > 0 { self.row_cum[y - 1] } else { 0.0 };
-        let u_local = (u - prev).max(0.0);
-        let row = &self.row_prefix[y * self.width..(y + 1) * self.width];
-        let x = row
-            .partition_point(|&v| v <= u_local)
-            .min(self.width - 1);
-        Some((x as u32, y as u32))
-    }
-
-    #[inline]
-    fn uniform_paintable_xy(&self, rng: &mut ChaCha8Rng) -> Option<(u32, u32)> {
-        if self.paintable.is_empty() {
-            return None;
-        }
-        let idx = self.paintable[rng.gen_range(0..self.paintable.len())];
-        let w = self.target.width;
-        Some((idx % w, idx / w))
-    }
-
-    #[inline]
-    fn sample_center(&self, rng: &mut ChaCha8Rng, weighted_prob: f32, jitter_scale: f32) -> (f32, f32) {
-        let target = self.target;
-        let use_weighted = rng.gen::<f32>() < weighted_prob || self.paintable.is_empty();
-        let (pxi, pyi) = if use_weighted {
-            self.sample_weighted_xy(rng)
-                .or_else(|| self.uniform_paintable_xy(rng))
-                .unwrap_or((0, 0))
-        } else {
-            self.uniform_paintable_xy(rng).unwrap_or((0, 0))
-        };
-        let (wx, wy) = target.pixel_center_world(pxi, pyi);
-        let jitter = jitter_scale * target.px_size;
-        let cx = (wx + (rng.gen::<f32>() - 0.5) * jitter).clamp(-HALF_CANVAS, HALF_CANVAS);
-        let cy = (wy + (rng.gen::<f32>() - 0.5) * jitter).clamp(-HALF_CANVAS, HALF_CANVAS);
-        (cx, cy)
-    }
-
-    #[inline]
-    fn sample_size_ln_diff(&self, rng: &mut ChaCha8Rng, ln_diff: f32) -> (f32, f32) {
-        let half_long = (self.ln_h_min + rng.gen::<f32>() * ln_diff).exp();
-        let long = 2.0 * half_long;
-        let (near, wide) = if self.smooth_bias { (0.25, 0.8) } else { (0.3, 1.2) };
-        let aspect = if rng.gen::<f32>() < 0.6 {
-            1.0 + rng.gen::<f32>() * near
-        } else {
-            1.0 + rng.gen::<f32>() * wide
-        };
-        let short = long / aspect;
-        if rng.gen::<bool>() {
-            (short, long)
-        } else {
-            (long, short)
-        }
-    }
-
-    #[inline]
-    fn sample_size(&self, rng: &mut ChaCha8Rng, r_cap: f32) -> (f32, f32) {
-        let r_cap = r_cap.max(self.h_min * 1.5);
-        self.sample_size_ln_diff(rng, r_cap.ln() - self.ln_h_min)
-    }
-
-    #[inline]
-    fn sample_rotation(&self, rng: &mut ChaCha8Rng, kind: ShapeKind) -> f32 {
-        if kind == ShapeKind::Square && rng.gen::<f32>() < 0.25 {
-            (rng.gen_range(0..4) as f32) * 90.0 + (rng.gen::<f32>() - 0.5) * 4.0
-        } else {
-            rng.gen::<f32>() * 360.0
-        }
-    }
-
-    #[inline]
-    fn random_candidate(&mut self, rng: &mut ChaCha8Rng, lp: LayerSampleParams) -> Candidate {
-        let kind = self.pick_kind(rng);
-        let (cx, cy) = self.sample_center(rng, 0.78, 1.6);
-
-        // Size regime: coarse-to-fine ramp, an always-on detail band, and a
-        // chance of any size for uncovered regions. Text/line art gets small
-        // candidates from the very first layers.
-        let u = rng.gen::<f32>();
-        let ln_diff = if u < 0.55 {
-            lp.ln_ramp_diff
-        } else if u < 0.80 {
-            self.ln_12_diff
-        } else {
-            self.ln_105_diff
-        };
-
-        let (width, height) = self.sample_size_ln_diff(rng, ln_diff);
-        let rotation = self.sample_rotation(rng, kind);
-        Candidate {
-            kind,
-            x: cx,
-            y: cy,
-            scale_x: width / NATIVE_SIZE,
-            scale_y: height / NATIVE_SIZE,
-            rotation,
-        }
-    }
-
-    /// Small candidate concentrated on the error hotspots (rescue phase).
-    fn rescue_candidate(&mut self, rng: &mut ChaCha8Rng, r_cap: f32) -> Candidate {
-        let kind = self.pick_kind(rng);
-        let (cx, cy) = self.sample_center(rng, 0.95, 0.8);
-        let (width, height) = self.sample_size(rng, r_cap);
-        let rotation = self.sample_rotation(rng, kind);
-        Candidate {
-            kind,
-            x: cx,
-            y: cy,
-            scale_x: width / NATIVE_SIZE,
-            scale_y: height / NATIVE_SIZE,
-            rotation,
-        }
-    }
-
-    /// Deterministic tiny shapes planted on the highest weighted-error pixels.
-    fn micro_candidates(&self, state: &CanvasState, top_k: usize) -> Vec<Candidate> {
-        let target = self.target;
-        let mut pixels: Vec<(f32, usize)> = (0..target.len())
-            .filter(|&i| target.opaque[i] && state.err[i] > 0.0)
-            .map(|i| (state.err[i], i))
-            .collect();
-        if pixels.is_empty() {
-            return Vec::new();
-        }
-        pixels.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        // Spread the picks out so they don't all land on the same blob.
-        let mut picked: Vec<usize> = Vec::new();
-        let min_dist = 2i32;
-        for (_, idx) in pixels {
-            let x = (idx as u32 % target.width) as i32;
-            let y = (idx as u32 / target.width) as i32;
-            if picked.iter().all(|&p| {
-                let px = (p as u32 % target.width) as i32;
-                let py = (p as u32 / target.width) as i32;
-                (px - x).abs() > min_dist || (py - y).abs() > min_dist
-            }) {
-                picked.push(idx);
-                if picked.len() >= top_k {
-                    break;
-                }
-            }
-        }
-        let px = target.px_size;
-        let sizes = [1.8 * px, 3.0 * px];
-        let ratios = [1.0f32, 1.8, 0.55];
-        let rotations = [0.0f32, 45.0, 90.0, 135.0];
-        let mut out = Vec::new();
-        for idx in picked {
-            let (wx, wy) = target.pixel_center_world(idx as u32 % target.width, idx as u32 / target.width);
-            for &kind in &self.enabled {
-                for &long in &sizes {
-                    for &ratio in &ratios {
-                        let (w, h) = if ratio >= 1.0 { (long, long / ratio) } else { (long, long / ratio) };
-                        for &rot in &rotations {
-                            if kind != ShapeKind::Square && rot != 0.0 && rot != 90.0 {
-                                continue;
-                            }
-                            out.push(Candidate {
-                                kind,
-                                x: wx,
-                                y: wy,
-                                scale_x: w / NATIVE_SIZE,
-                                scale_y: h / NATIVE_SIZE,
-                                rotation: rot,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Small local perturbation of the current best candidate.
-fn mutate_candidate(rng: &mut ChaCha8Rng, base: &Candidate, round: u32, rounds: u32, px_size: f32) -> Candidate {
-    let t = if rounds > 1 { round as f32 / (rounds - 1) as f32 } else { 0.0 };
-    let factor = 1.0 - 0.55 * t; // 1.0 -> 0.45 over the rounds
-    let mut c = *base;
-
-    let pos = 2.0 * px_size * factor * (0.6 + rng.gen::<f32>() * 0.8);
-    if rng.gen::<f32>() < 0.9 {
-        c.x = (c.x + (rng.gen::<f32>() * 2.0 - 1.0) * pos).clamp(-HALF_CANVAS - 16.0, HALF_CANVAS + 16.0);
-    }
-    if rng.gen::<f32>() < 0.9 {
-        c.y = (c.y + (rng.gen::<f32>() * 2.0 - 1.0) * pos).clamp(-HALF_CANVAS - 16.0, HALF_CANVAS + 16.0);
-    }
-    if rng.gen::<f32>() < 0.9 {
-        let delta = (rng.gen::<f32>() * 2.0 - 1.0) * 0.13 * factor;
-        c.scale_x = (c.scale_x * delta.exp()).clamp(0.004, 4.0);
-    }
-    if rng.gen::<f32>() < 0.9 {
-        let delta = (rng.gen::<f32>() * 2.0 - 1.0) * 0.13 * factor;
-        c.scale_y = (c.scale_y * delta.exp()).clamp(0.004, 4.0);
-    }
-    if rng.gen::<f32>() < 0.8 {
-        c.rotation = normalize_rotation(c.rotation + (rng.gen::<f32>() * 2.0 - 1.0) * 9.0 * factor);
-    }
-    c
 }
 
 /// Replays finished layers into a fresh `CanvasState` (for verification and
@@ -1812,7 +1544,6 @@ mod tests {
     fn draft_config(background: BackgroundMode) -> GenerationConfig {
         GenerationConfig {
             shape_count: 24,
-            seed: 7,
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),
             background,
@@ -1866,13 +1597,14 @@ mod tests {
     }
 
     #[test]
-    fn same_seed_gives_identical_layers() {
+    fn deterministic_without_seed() {
         let img = synthetic_image(48, 48);
         let config = draft_config(BackgroundMode::Solid([0, 0, 0]));
         let a = run(&img, &config);
         let b = run(&img, &config);
         assert_eq!(a.layers.len(), b.layers.len());
         assert_eq!(a.layers, b.layers);
+        assert_eq!(a.rmse.to_bits(), b.rmse.to_bits());
     }
 
     #[test]
@@ -2002,7 +1734,6 @@ mod tests {
     fn phase1_config(structured: bool, compact: bool, auto_stop: bool, shapes: usize) -> GenerationConfig {
         GenerationConfig {
             shape_count: shapes,
-            seed: 7,
             preset: QualityPreset::Draft,
             enabled: ShapeSelection::all(),
             background: BackgroundMode::Solid([15, 15, 15]),

@@ -490,7 +490,6 @@ fn main() {
     // 3) Full generation pipelines (CPU only)
     let make_cfg = |preset, shapes, bg, structured, compact| GenerationConfig {
         shape_count: shapes,
-        seed: 42,
         preset,
         enabled: ShapeSelection::all(),
         background: bg,
