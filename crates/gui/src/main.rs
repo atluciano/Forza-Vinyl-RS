@@ -36,13 +36,18 @@ const APP_TITLE: &str = "Forza Vinyl RS";
 const DISPLAY_PREVIEW_RES: u32 = 768;
 const EXPORT_PREVIEW_RES: u32 = 1024;
 const ORIGINAL_PREVIEW_RES: u32 = 768;
-const LEFT_PANEL_WIDTH: f32 = 348.0;
+const LEFT_PANEL_WIDTH: f32 = 368.0;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 118, 64);
 const ACCENT_SOFT: Color32 = Color32::from_rgb(255, 168, 120);
-const BG_PANEL: Color32 = Color32::from_rgb(22, 22, 29);
+const ACCENT_TEXT: Color32 = Color32::from_rgb(20, 14, 8);
+const BG_PANEL: Color32 = Color32::from_rgb(18, 18, 24);
+const BG_CARD: Color32 = Color32::from_rgb(28, 28, 37);
+const BG_TRACK: Color32 = Color32::from_rgb(15, 15, 20);
+const BORDER_CARD: Color32 = Color32::from_rgb(48, 48, 62);
 const BG_CANVAS: Color32 = Color32::from_rgb(12, 12, 16);
-const TEXT_WEAK: Color32 = Color32::from_rgb(158, 158, 172);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 238, 245);
+const TEXT_WEAK: Color32 = Color32::from_rgb(152, 152, 168);
 const OK_GREEN: Color32 = Color32::from_rgb(120, 220, 150);
 const ERR_RED: Color32 = Color32::from_rgb(255, 120, 120);
 const WARN_YELLOW: Color32 = Color32::from_rgb(255, 208, 110);
@@ -991,16 +996,24 @@ impl ForzaVinylApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("FORZA").strong().size(20.0).color(Color32::WHITE));
+            ui.label(RichText::new("FORZA").strong().size(19.0).color(Color32::WHITE));
             ui.add_space(-4.0);
-            ui.label(RichText::new("VINYL RS").strong().size(20.0).color(ACCENT));
-            ui.add_space(8.0);
-            ui.label(RichText::new("geometrizador de vinis  ·  formato ForzaLiveryStudio (.3so)").weak().size(12.5));
+            ui.label(RichText::new("VINYL RS").strong().size(19.0).color(ACCENT));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                let label = format!("CPU ({} threads)", cpu_thread_count());
-                ui.label(RichText::new(label).size(12.5).color(OK_GREEN));
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_CARD))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("CPU · {} threads", cpu_thread_count()))
+                                .size(12.0)
+                                .color(OK_GREEN),
+                        );
+                    });
             });
         });
     }
@@ -1011,10 +1024,14 @@ impl ForzaVinylApp {
         ui.horizontal_centered(|ui| {
             ui.add_space(6.0);
             let color = self.status.color();
-            ui.label(RichText::new(&self.status.text).size(12.5).color(color));
+            ui.label(RichText::new(&self.status.text).size(12.0).color(color));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("forza-vinyl-rs {}  ·  offline, sem injeção de memória", forza_vinyl_core::VERSION)).weak().size(11.5));
+                ui.label(
+                    RichText::new(format!("v{} · offline", forza_vinyl_core::VERSION))
+                        .weak()
+                        .size(11.5),
+                );
             });
         });
     }
@@ -1027,365 +1044,495 @@ impl ForzaVinylApp {
         let running = self.job.is_some();
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.set_width(LEFT_PANEL_WIDTH - 28.0);
+                    let inner_w = LEFT_PANEL_WIDTH - 24.0;
+                    ui.set_width(inner_w);
 
-                    // ---------- Imagem ----------
-                    section_title(ui, "IMAGEM");
-                    if let Some(src) = &self.source {
-                        ui.label(RichText::new(&src.file_name).strong().color(Color32::WHITE));
-                        ui.label(
-                            RichText::new(format!("{} x {} px  ·  canvas quadrado com ajuste proporcional", src.image.width(), src.image.height()))
-                                .weak()
-                                .size(12.0),
-                        );
-                    } else {
-                        ui.label(RichText::new("Nenhuma imagem carregada.").weak());
-                    }
-                    ui.add_enabled_ui(!running, |ui| {
-                        let btn_text = if self.source.is_some() { "Trocar imagem…" } else { "Abrir imagem…" };
-                        if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(RichText::new(btn_text).strong())).clicked() {
-                            actions.open_image = true;
-                        }
-                        ui.label(RichText::new("PNG, JPG, WebP ou BMP — ou arraste o arquivo para a janela.").weak().size(11.5));
-                    });
-
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Fundo do grupo").size(12.5).color(ACCENT_SOFT));
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(self.config.bg_mode == BgMode::Transparent, "Transparente").clicked() {
-                            self.config.bg_mode = BgMode::Transparent;
-                        }
-                        if ui.selectable_label(self.config.bg_mode == BgMode::Solid, "Cor sólida").clicked() {
-                            self.config.bg_mode = BgMode::Solid;
-                        }
-                        if self.config.bg_mode == BgMode::Solid {
-                            ui.add_space(4.0);
-                            egui::color_picker::color_edit_button_srgb(ui, &mut self.config.bg_color);
-                        }
-                    });
-                    let bg_help = match self.config.bg_mode {
-                        BgMode::Transparent => "As formas cobrem só as áreas opacas do PNG; o resto fica transparente.",
-                        BgMode::Solid => "A imagem é composta sobre a cor escolhida e o quadrado inteiro é pintado.",
-                    };
-                    ui.label(RichText::new(bg_help).weak().size(11.5));
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // ---------- Geometrização ----------
-                    section_title(ui, "GEOMETRIZAÇÃO");
-                    ui.add_enabled_ui(!running, |ui| {
-                        // Segmented generation mode selector (Iterativo · Vetorizar · Híbrido).
+                    // ---------- Card 1: Imagem ----------
+                    ui_card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Modo");
-                            ui.selectable_value(&mut self.config.mode, GenerationMode::Iterative, "Iterativo");
-                            ui.selectable_value(&mut self.config.mode, GenerationMode::Vectorize, "Vetorizar");
-                            ui.selectable_value(&mut self.config.mode, GenerationMode::Hybrid, "Híbrido");
-                        });
-                        let mode_note = match self.config.mode {
-                            GenerationMode::Iterative => {
-                                "Otimizador determinístico (fotos, gradientes e ilustrações gerais)."
-                            }
-                            GenerationMode::Vectorize => {
-                                "Decomposição geométrica em mínimo de camadas (ideal para logos, brasões e letras)."
-                            }
-                            GenerationMode::Hybrid => {
-                                "Base vetorizada limpa + refinamento iterativo no resíduo (logos com sombras ou gradientes)."
-                            }
-                        };
-                        ui.label(RichText::new(mode_note).weak().size(11.0));
-
-                        ui.add_space(6.0);
-                        let params = self.config.preset.params();
-                        ui.horizontal(|ui| {
-                            ui.label("Qualidade");
-                            egui::ComboBox::from_id_salt("preset_combo")
-                                .width(190.0)
-                                .selected_text(self.config.preset.label_pt())
-                                .show_ui(ui, |ui| {
-                                    for preset in QualityPreset::ALL {
-                                        ui.selectable_value(&mut self.config.preset, preset, preset.label_pt());
+                            section_title(ui, "IMAGEM");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(!running, |ui| {
+                                    let btn_text = if self.source.is_some() { "Trocar…" } else { "Abrir imagem…" };
+                                    let btn = egui::Button::new(RichText::new(btn_text).strong().size(12.5))
+                                        .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text("PNG, JPG, WebP ou BMP (ou arraste o arquivo para a janela)")
+                                        .clicked()
+                                    {
+                                        actions.open_image = true;
                                     }
                                 });
-                        });
-                        let detail = format!(
-                            "Canvas {}×{}  ·  busca determinística + refinamento preciso",
-                            params.work_res, params.work_res
-                        );
-                        ui.label(RichText::new(detail).weak().size(11.5));
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Formas");
-                            ui.add(
-                                egui::Slider::new(&mut self.config.shape_count, 50..=MAX_SHAPES)
-                                    .logarithmic(true)
-                                    .show_value(false)
-                                    .clamping(egui::SliderClamping::Always),
-                            );
-                            ui.label(RichText::new(format!("{}", self.config.shape_count)).strong().color(ACCENT_SOFT));
-                        });
-
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Primitivas nativas").size(12.5).color(ACCENT_SOFT));
-                        for kind in ShapeKind::ALL {
-                            let mut on = self.config.enabled.is_enabled(kind);
-                            let label = match kind {
-                                ShapeKind::Square => format!("Square #{} — quadrado/retângulo", kind.shape_id()),
-                                ShapeKind::Circle => format!("Circle #{} — círculo/elipse", kind.shape_id()),
-                                ShapeKind::Triangle => format!("Triangle #{} — triângulo", kind.shape_id()),
-                                ShapeKind::RightTriangle => format!("Right triangle #{} — triângulo retângulo", kind.shape_id()),
-                            };
-                            if ui.checkbox(&mut on, RichText::new(label).size(12.5)).changed() {
-                                self.config.enabled.set(kind, on);
-                            }
-                        }
-                        if !self.config.enabled.any() {
-                            ui.label(RichText::new("Nenhuma marcada: todas as primitivas serão usadas.").weak().size(11.0));
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Ênfase em contornos");
-                            ui.add(
-                                egui::Slider::new(&mut self.config.edge_emphasis, 0.0..=5.0)
-                                    .fixed_decimals(1)
-                                    .show_value(true),
-                            );
-                        });
-                        ui.label(RichText::new("Mais = contornos/letras valem mais; menos = trata tudo igual.").weak().size(11.0));
-                        ui.checkbox(
-                            &mut self.config.smooth_bias,
-                            RichText::new("Preferir formas suaves (menos triângulos)").size(12.5),
-                        )
-                        .on_hover_text("Prioriza círculos e quadrados nas propostas; triângulos entram quando realmente reduzem o erro.");
-                        ui.checkbox(
-                            &mut self.config.structured,
-                            RichText::new("Propor formas estruturadas (mais inteligente)").size(12.5),
-                        )
-                        .on_hover_text(
-                            "Detecta retângulos, elipses e triângulos a partir da própria imagem (barras, letras, molduras e furos) e os coloca na disputa de candidatos — uma barra vira 1 forma em vez de várias.",
-                        );
-                        ui.checkbox(
-                            &mut self.config.compact,
-                            RichText::new("Compactar camadas ao final (menos formas)").size(12.5),
-                        )
-                        .on_hover_text(
-                            "Depois de gerar, remove as camadas de menor contribuição (formas empilhadas/redundantes) e confere o RMSE resultante.",
-                        );
-                        ui.checkbox(
-                            &mut self.config.auto_stop,
-                            RichText::new("Parar quando o ganho ficar marginal").size(12.5),
-                        )
-                        .on_hover_text("Interrompe a geração quando uma camada nova melhora quase nada — evita gastar centenas de camadas na cauda.");
-                    });
-
-                    ui.add_space(10.0);
-                    if let Some(job) = &self.job {
-                        let frac = if job.total > 0 { job.done as f32 / job.total as f32 } else { 0.0 };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(ui.available_width())
-                                .animate(true)
-                                .text(format!("{} / {} formas", job.done, job.total)),
-                        );
-                        let secs = job.elapsed_ms as f32 / 1000.0;
-                        let rate = if secs > 0.05 { job.done as f32 / secs } else { 0.0 };
-                        ui.label(
-                            RichText::new(format!("RMSE {:.2}  ·  {:.1}s  ·  {:.0} formas/s", job.rmse, secs, rate))
-                                .size(12.0)
-                                .color(ACCENT_SOFT),
-                        );
-                        if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(RichText::new("Cancelar").strong())).clicked() {
-                            actions.cancel = true;
-                        }
-                    } else {
-                        let can_generate = self.source.is_some();
-                        let text = RichText::new(if self.result.is_some() { "Geometrizar novamente" } else { "Geometrizar" })
-                            .strong()
-                            .size(15.5)
-                            .color(if can_generate { Color32::from_rgb(20, 14, 8) } else { Color32::from_gray(120) });
-                        let btn = egui::Button::new(text)
-                            .fill(if can_generate { ACCENT } else { Color32::from_rgb(54, 54, 64) })
-                            .corner_radius(CornerRadius::same(8));
-                        let resp = ui.add_enabled(can_generate, btn.min_size(Vec2::new(ui.available_width(), 38.0)));
-                        if resp.clicked() {
-                            actions.generate = true;
-                        }
-                        if !can_generate {
-                            ui.label(RichText::new("Abra uma imagem para habilitar a geração.").weak().size(11.5));
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // ---------- Resultado / exportação ----------
-                    section_title(ui, "RESULTADO E EXPORTAÇÃO");
-                    if let Some(res) = &self.result {
-                        let secs = res.elapsed_ms as f64 / 1000.0;
-                        ui.label(
-                            RichText::new(format!("{} formas  ·  RMSE {:.2}  ·  {:.1}s", res.group.layers.len(), res.rmse, secs))
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(RichText::new(format!("Backend: {}", res.backend)).weak().size(11.5));
-                        if let Some(c) = &res.compaction {
-                            if c.removed > 0 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Compactação: {} → {} camadas (RMSE {:.2} → {:.2})",
-                                        c.before_count, c.after_count, c.before_rmse, c.after_rmse
-                                    ))
-                                    .color(ACCENT_SOFT)
-                                    .size(12.0),
-                                );
-                            }
-                        }
-                        if res.cancelled {
-                            ui.label(RichText::new("Resultado parcial (cancelado) — exportável.").color(WARN_YELLOW).size(12.0));
-                        } else if !res.completed {
-                            ui.label(RichText::new("Parada antecipada (ganho marginal ou convergiu).").color(WARN_YELLOW).size(12.0));
-                        }
-                        let stale = self.result_is_stale();
-                        if stale {
-                            ui.label(
-                                RichText::new("Configurações alteradas desde esta geração — gere novamente para atualizar o resultado.")
-                                    .color(WARN_YELLOW)
-                                    .size(11.5),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(!running, |ui| {
-                            if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Salvar .3so (ForzaLiveryStudio)").strong()).fill(Color32::from_rgb(64, 46, 96))).clicked() {
-                                actions.save_3so = true;
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.add_sized([(ui.available_width() - 6.0) * 0.5, 30.0], egui::Button::new("Preview PNG")).clicked() {
-                                    actions.save_preview = true;
-                                }
-                                if ui.add_sized([(ui.available_width() - 6.0) * 0.5, 30.0], egui::Button::new("shapes.json")).clicked() {
-                                    actions.save_json = true;
-                                }
                             });
                         });
 
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Exportar direto para o jogo").size(12.5).color(ACCENT_SOFT));
-                        ui.horizontal(|ui| {
-                            ui.label("Jogo");
-                            let sel_text = self
-                                .selected_game
-                                .as_ref()
-                                .and_then(|k| self.games.iter().find(|g| &g.key() == k))
-                                .map(|g| g.display_name())
-                                .unwrap_or_else(|| "Nenhum Forza detectado".to_string());
-                            egui::ComboBox::from_id_salt("export_game_combo")
-                                .width(214.0)
-                                .selected_text(sel_text)
-                                .show_ui(ui, |ui| {
-                                    for g in &self.games {
-                                        let text = if g.has_save() {
-                                            format!("{} — {}", g.title.label(), g.store.label())
-                                        } else {
-                                            format!("{} — {} (sem save)", g.title.label(), g.store.label())
-                                        };
-                                        ui.selectable_value(&mut self.selected_game, Some(g.key()), text);
-                                    }
+                        if let Some(src) = &self.source {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&src.file_name).strong().color(TEXT_PRIMARY).size(13.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}×{}", src.image.width(), src.image.height()))
+                                            .size(11.5)
+                                            .color(TEXT_WEAK),
+                                    );
                                 });
-                        });
-                        let selected_idx: Option<usize> = self
-                            .selected_game
-                            .as_ref()
-                            .and_then(|k| self.games.iter().position(|g| &g.key() == k));
-                        if let Some(g) = selected_idx.and_then(|i| self.games.get(i)) {
-                            ui.label(RichText::new(g.save_label()).weak().size(11.0));
-                            if !g.has_save() && !g.note.is_empty() {
-                                ui.label(RichText::new(&g.note).color(WARN_YELLOW).size(11.0));
-                            }
-                        } else if self.games.is_empty() {
+                            });
+                        } else {
                             ui.label(
-                                RichText::new("Nenhum Forza Horizon instalado detectado (FH4, FH5 ou FH6).")
-                                    .weak()
-                                    .size(11.5),
+                                RichText::new("Arraste um PNG/JPG/WebP ou clique em Abrir imagem.")
+                                    .size(12.0)
+                                    .color(TEXT_WEAK),
                             );
                         }
-                        if ui.small_button("Detectar jogos novamente").clicked() {
-                            actions.redetect_games = true;
-                        }
-                        let can_export = selected_idx
-                            .and_then(|i| self.games.get(i))
-                            .map(|g| g.has_save())
-                            .unwrap_or(false)
-                            && !running;
-                        let export_text = RichText::new("Exportar para o jogo")
-                            .strong()
-                            .color(if can_export { Color32::from_rgb(20, 14, 8) } else { Color32::from_gray(120) });
-                        let export_btn = egui::Button::new(export_text)
-                            .fill(if can_export { ACCENT } else { Color32::from_rgb(54, 54, 64) })
-                            .corner_radius(CornerRadius::same(8));
-                        if ui
-                            .add_enabled(can_export, export_btn.min_size(Vec2::new(ui.available_width(), 34.0)))
-                            .clicked()
-                        {
-                            if let Some(i) = selected_idx {
-                                self.export_confirm = Some(i);
-                            }
-                        }
-                        ui.label(
-                            RichText::new("Offline: grava o container nativo direto no save, com backup antes. Jogo fechado; nenhum vinil existente é sobrescrito.")
-                                .weak()
-                                .size(11.0),
-                        );
 
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Alternativa: exportar via ForzaLiveryStudio (.3so)").size(12.5).color(ACCENT_SOFT));
-                        ui.label(
-                            RichText::new(
-                                "1. Salve o .3so e abra no ForzaLiveryStudio (ou use o botão abaixo).\n2. No FLS: Export → escolha o jogo (FH6/FH5) → PGS/asset folder ou WGS.\n3. Jogo fechado e nuvem sincronizada; faça backup do save.",
-                            )
-                            .weak()
-                            .size(11.5),
-                        );
-                        match &self.fls_exe {
-                            Some(exe) => {
-                                ui.add_enabled_ui(!running, |ui| {
-                                    if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(RichText::new("Abrir no ForzaLiveryStudio").strong())).clicked() {
-                                        actions.open_fls = true;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        let name = exe.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                                        ui.label(RichText::new(format!("FLS: {name}")).weak().size(11.0));
-                                        if ui.small_button("trocar").clicked() {
-                                            actions.pick_fls = true;
-                                        }
-                                        if ui.small_button("remover").clicked() {
-                                            actions.clear_fls = true;
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Fundo").size(12.5).color(TEXT_WEAK));
+                                ui.add_space(4.0);
+                                let swatch_w = if self.config.bg_mode == BgMode::Solid { 46.0 } else { 0.0 };
+                                let seg_w = (ui.available_width() - swatch_w).max(140.0);
+                                segmented_bar(
+                                    ui,
+                                    &mut self.config.bg_mode,
+                                    &[
+                                        (
+                                            BgMode::Transparent,
+                                            "Transparente",
+                                            "As formas cobrem só as áreas opacas do PNG; o resto fica transparente.",
+                                        ),
+                                        (
+                                            BgMode::Solid,
+                                            "Cor sólida",
+                                            "A imagem é composta sobre a cor escolhida e o quadrado inteiro é pintado.",
+                                        ),
+                                    ],
+                                    seg_w,
+                                    26.0,
+                                );
+                                if self.config.bg_mode == BgMode::Solid {
+                                    egui::color_picker::color_edit_button_srgb(ui, &mut self.config.bg_color);
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // ---------- Card 2: Geração ----------
+                    ui_card(ui, |ui| {
+                        section_title(ui, "GERAÇÃO");
+
+                        ui.add_enabled_ui(!running, |ui| {
+                            // Full-width segmented mode selector.
+                            let full_w = ui.available_width();
+                            segmented_bar(
+                                ui,
+                                &mut self.config.mode,
+                                &[
+                                    (
+                                        GenerationMode::Iterative,
+                                        "Iterativo",
+                                        "Otimizador determinístico — ideal para fotos, gradientes e ilustrações.",
+                                    ),
+                                    (
+                                        GenerationMode::Vectorize,
+                                        "Vetorizar",
+                                        "Decomposição geométrica em mínimo de camadas — ideal para logos, brasões e letras.",
+                                    ),
+                                    (
+                                        GenerationMode::Hybrid,
+                                        "Híbrido",
+                                        "Base vetorizada limpa + refinamento iterativo — ideal para logos com sombras ou gradientes.",
+                                    ),
+                                ],
+                                full_w,
+                                30.0,
+                            );
+
+                            let mode_hint = match self.config.mode {
+                                GenerationMode::Iterative => "Fotos, gradientes e ilustrações gerais",
+                                GenerationMode::Vectorize => "Logos, brasões e letras com o mínimo de camadas",
+                                GenerationMode::Hybrid => "Base vetorial limpa + refinamento de sombras/detalhes",
+                            };
+                            ui.label(RichText::new(mode_hint).size(11.5).color(TEXT_WEAK));
+
+                            ui.add_space(6.0);
+
+                            // Qualidade
+                            ui.horizontal(|ui| {
+                                fixed_left_label(ui, 76.0, "Qualidade");
+                                let combo_w = ui.available_width();
+                                egui::ComboBox::from_id_salt("preset_combo")
+                                    .width(combo_w)
+                                    .selected_text(preset_label_with_res(self.config.preset))
+                                    .show_ui(ui, |ui| {
+                                        for preset in QualityPreset::ALL {
+                                            ui.selectable_value(
+                                                &mut self.config.preset,
+                                                preset,
+                                                preset_label_with_res(preset),
+                                            );
                                         }
                                     });
+                            });
+
+                            ui.add_space(3.0);
+
+                            // Limite de formas
+                            let is_vec = self.config.mode == GenerationMode::Vectorize;
+                            ui.horizontal(|ui| {
+                                let lbl = if is_vec { "Máx. formas" } else { "Formas" };
+                                fixed_left_label(ui, 76.0, lbl);
+                                let val_w = 46.0;
+                                let slider_w = (ui.available_width() - val_w - 8.0).max(80.0);
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width = slider_w;
+                                    ui.add(
+                                        egui::Slider::new(&mut self.config.shape_count, 50..=MAX_SHAPES)
+                                            .logarithmic(true)
+                                            .show_value(false)
+                                            .clamping(egui::SliderClamping::Always),
+                                    );
                                 });
-                            }
-                            None => {
-                                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new("Selecionar ForzaLiveryStudio.exe…")).clicked() {
-                                    actions.pick_fls = true;
-                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}", self.config.shape_count))
+                                            .strong()
+                                            .size(13.0)
+                                            .color(ACCENT_SOFT),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Collapsible advanced options (hidden by default to keep UI clean).
+                            let custom_shapes = ShapeKind::ALL.iter().any(|&k| !self.config.enabled.is_enabled(k));
+                            let adv_title = if custom_shapes {
+                                "Opções avançadas  ·  personalizado"
+                            } else {
+                                "Opções avançadas"
+                            };
+                            egui::CollapsingHeader::new(RichText::new(adv_title).size(12.5).color(TEXT_WEAK))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.add_space(2.0);
+                                    ui.label(RichText::new("Primitivas nativas").size(12.0).color(ACCENT_SOFT));
+                                    egui::Grid::new("primitives_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for (idx, kind) in ShapeKind::ALL.iter().copied().enumerate() {
+                                                let mut on = self.config.enabled.is_enabled(kind);
+                                                let short = match kind {
+                                                    ShapeKind::Square => "Square #101",
+                                                    ShapeKind::Circle => "Circle #102",
+                                                    ShapeKind::Triangle => "Triangle #103",
+                                                    ShapeKind::RightTriangle => "Right tri. #104",
+                                                };
+                                                if ui
+                                                    .checkbox(&mut on, RichText::new(short).size(12.0))
+                                                    .on_hover_text(kind.label_pt())
+                                                    .changed()
+                                                {
+                                                    self.config.enabled.set(kind, on);
+                                                }
+                                                if idx % 2 == 1 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+                                    if !self.config.enabled.any() {
+                                        ui.label(RichText::new("Nenhuma marcada: todas serão usadas.").weak().size(11.0));
+                                    }
+
+                                    ui.add_space(6.0);
+                                    let iterative_opts = self.config.mode != GenerationMode::Vectorize;
+                                    ui.add_enabled_ui(iterative_opts, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Contornos").size(12.0))
+                                                .on_hover_text("Peso extra para bordas e letras no otimizador iterativo (0 desativa).");
+                                            ui.add(
+                                                egui::Slider::new(&mut self.config.edge_emphasis, 0.0..=5.0)
+                                                    .fixed_decimals(1)
+                                                    .show_value(true),
+                                            );
+                                        });
+                                        ui.checkbox(
+                                            &mut self.config.smooth_bias,
+                                            RichText::new("Preferir formas suaves").size(12.0),
+                                        )
+                                        .on_hover_text("Prioriza círculos e quadrados nas propostas iterativas.");
+                                        ui.checkbox(
+                                            &mut self.config.structured,
+                                            RichText::new("Propostas estruturadas").size(12.0),
+                                        )
+                                        .on_hover_text("Detecta barras, retângulos, elipses e furos diretamente da imagem.");
+                                        ui.checkbox(
+                                            &mut self.config.auto_stop,
+                                            RichText::new("Parar com ganho marginal").size(12.0),
+                                        )
+                                        .on_hover_text("Interrompe automaticamente quando novas camadas melhoram muito pouco.");
+                                    });
+                                    ui.checkbox(
+                                        &mut self.config.compact,
+                                        RichText::new("Compactar camadas ao final").size(12.0),
+                                    )
+                                    .on_hover_text("Remove camadas redundantes preservando o RMSE.");
+                                });
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Primary Generate / Progress CTA
+                        if let Some(job) = &self.job {
+                            let frac = if job.total > 0 { job.done as f32 / job.total as f32 } else { 0.0 };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(ui.available_width())
+                                    .animate(true)
+                                    .text(format!("{} / {} formas", job.done, job.total)),
+                            );
+                            let secs = job.elapsed_ms as f32 / 1000.0;
+                            let rate = if secs > 0.05 { job.done as f32 / secs } else { 0.0 };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("RMSE {:.2} · {:.1}s · {:.0}/s", job.rmse, secs, rate))
+                                        .size(11.5)
+                                        .color(ACCENT_SOFT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button(RichText::new("Cancelar").strong().size(12.0)).clicked() {
+                                        actions.cancel = true;
+                                    }
+                                });
+                            });
+                        } else {
+                            let can_generate = self.source.is_some();
+                            let stale = self.result_is_stale();
+                            let label = if self.result.is_none() {
+                                "Geometrizar"
+                            } else if stale {
+                                "Aplicar e regerar"
+                            } else {
+                                "Geometrizar novamente"
+                            };
+                            let text = RichText::new(label)
+                                .strong()
+                                .size(15.0)
+                                .color(if can_generate { ACCENT_TEXT } else { Color32::from_gray(125) });
+                            let fill = if can_generate { ACCENT } else { Color32::from_rgb(48, 48, 58) };
+                            if full_width_cta(ui, text, fill, 38.0, can_generate, "").clicked() {
+                                actions.generate = true;
                             }
                         }
-                    } else {
-                        ui.label(
-                            RichText::new("O resultado aparece aqui depois de geometrizar. Você poderá salvar o .3so, o preview PNG e o shapes.json.")
-                                .weak()
-                                .size(12.0),
-                        );
-                    }
+                    });
 
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
+
+                    // ---------- Card 3: Resultado e Exportação ----------
+                    ui_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            section_title(ui, "RESULTADO E EXPORTAÇÃO");
+                            if let Some(res) = &self.result {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.result_is_stale() {
+                                        badge_chip(ui, "alterado", WARN_YELLOW);
+                                    } else if res.cancelled {
+                                        badge_chip(ui, "parcial", WARN_YELLOW);
+                                    } else if !res.completed && res.config.mode != GenerationMode::Vectorize {
+                                        badge_chip(ui, "convergiu", OK_GREEN);
+                                    }
+                                });
+                            }
+                        });
+
+                        if let Some(res) = &self.result {
+                            let secs = res.elapsed_ms as f64 / 1000.0;
+                            let total_w = ui.available_width();
+                            let chip_w = (total_w - 12.0) / 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let forms_tip = res
+                                    .compaction
+                                    .as_ref()
+                                    .filter(|c| c.removed > 0)
+                                    .map(|c| format!("Compactado: {} → {} camadas", c.before_count, c.after_count))
+                                    .unwrap_or_else(|| format!("Modo: {}", res.config.mode.label_pt()));
+                                metric_chip(ui, "FORMAS", &format!("{}", res.group.layers.len()), chip_w, &forms_tip);
+                                metric_chip(ui, "RMSE", &format!("{:.2}", res.rmse), chip_w, "Erro médio (menor = mais fiel)");
+                                metric_chip(ui, "TEMPO", &format!("{:.1}s", secs), chip_w, &res.backend);
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Direct export to game
+                            ui.horizontal(|ui| {
+                                let sel_text = self
+                                    .selected_game
+                                    .as_ref()
+                                    .and_then(|k| self.games.iter().find(|g| &g.key() == k))
+                                    .map(|g| g.display_name())
+                                    .unwrap_or_else(|| "Nenhum Forza detectado".to_string());
+                                let refresh_w = 30.0;
+                                let combo_w = (ui.available_width() - refresh_w - 6.0).max(120.0);
+                                egui::ComboBox::from_id_salt("export_game_combo")
+                                    .width(combo_w)
+                                    .selected_text(sel_text)
+                                    .show_ui(ui, |ui| {
+                                        for g in &self.games {
+                                            let text = if g.has_save() {
+                                                format!("{} — {}", g.title.label(), g.store.label())
+                                            } else {
+                                                format!("{} — {} (sem save)", g.title.label(), g.store.label())
+                                            };
+                                            ui.selectable_value(&mut self.selected_game, Some(g.key()), text);
+                                        }
+                                    });
+                                if ui
+                                    .add_sized([refresh_w, 24.0], egui::Button::new("↻"))
+                                    .on_hover_text("Detectar jogos Forza instalados novamente")
+                                    .clicked()
+                                {
+                                    actions.redetect_games = true;
+                                }
+                            });
+
+                            let selected_idx: Option<usize> = self
+                                .selected_game
+                                .as_ref()
+                                .and_then(|k| self.games.iter().position(|g| &g.key() == k));
+                            if let Some(g) = selected_idx.and_then(|i| self.games.get(i)) {
+                                if !g.has_save() && !g.note.is_empty() {
+                                    ui.label(RichText::new(&g.note).color(WARN_YELLOW).size(11.0));
+                                }
+                            }
+
+                            let can_export = selected_idx
+                                .and_then(|i| self.games.get(i))
+                                .map(|g| g.has_save())
+                                .unwrap_or(false)
+                                && !running;
+                            let export_text = RichText::new("Exportar para o jogo")
+                                .strong()
+                                .size(13.5)
+                                .color(if can_export { Color32::WHITE } else { Color32::from_gray(125) });
+                            let export_fill = if can_export {
+                                Color32::from_rgb(46, 128, 86)
+                            } else {
+                                Color32::from_rgb(48, 48, 58)
+                            };
+                            if full_width_cta(
+                                ui,
+                                export_text,
+                                export_fill,
+                                34.0,
+                                can_export,
+                                "Grava um container novo no save com backup automático (jogo fechado)",
+                            )
+                            .clicked()
+                            {
+                                if let Some(i) = selected_idx {
+                                    self.export_confirm = Some(i);
+                                }
+                            }
+
+                            ui.add_space(6.0);
+
+                            // Compact file export row: .3so | PNG | JSON
+                            ui.add_enabled_ui(!running, |ui| {
+                                let row_w = ui.available_width();
+                                let btn_w = (row_w - 12.0) / 3.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add_sized(
+                                            [btn_w, 30.0],
+                                            egui::Button::new(RichText::new("Salvar .3so").strong().size(12.0))
+                                                .fill(Color32::from_rgb(64, 46, 96))
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text("Projeto ForzaLiveryStudio (.3so)")
+                                        .clicked()
+                                    {
+                                        actions.save_3so = true;
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [btn_w, 30.0],
+                                            egui::Button::new(RichText::new("PNG").size(12.0))
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text("Salvar preview PNG 1024×1024 transparente")
+                                        .clicked()
+                                    {
+                                        actions.save_preview = true;
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [btn_w, 30.0],
+                                            egui::Button::new(RichText::new("JSON").size(12.0))
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text("Exportar camadas em shapes.json")
+                                        .clicked()
+                                    {
+                                        actions.save_json = true;
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    match &self.fls_exe {
+                                        Some(exe) => {
+                                            let name = exe
+                                                .file_name()
+                                                .map(|s| s.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            if ui
+                                                .button(RichText::new("Abrir no FLS").size(12.0))
+                                                .on_hover_text(format!("Abrir .3so no {name}"))
+                                                .clicked()
+                                            {
+                                                actions.open_fls = true;
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("×").on_hover_text("Remover executável do FLS").clicked() {
+                                                    actions.clear_fls = true;
+                                                }
+                                                if ui.small_button("trocar").on_hover_text("Alterar ForzaLiveryStudio.exe").clicked() {
+                                                    actions.pick_fls = true;
+                                                }
+                                            });
+                                        }
+                                        None => {
+                                            if ui
+                                                .small_button("Configurar ForzaLiveryStudio.exe…")
+                                                .on_hover_text("Opcional: permite abrir o .3so direto no ForzaLiveryStudio")
+                                                .clicked()
+                                            {
+                                                actions.pick_fls = true;
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("Clique em Geometrizar para ver camadas, RMSE e opções de exportação.")
+                                    .size(12.0)
+                                    .color(TEXT_WEAK),
+                            );
+                        }
+                    });
+
+                    ui.add_space(12.0);
                 });
             });
         });
@@ -1400,38 +1547,65 @@ impl ForzaVinylApp {
         let has_live = self.textures.live.is_some();
         let has_recon = self.result.is_some() || (running && has_live);
 
-        // Toolbar
-        ui.add_space(6.0);
+        // Clean top preview toolbar with high-visibility segmented controls.
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.selectable_value(&mut self.config.view_mode, ViewMode::Original, "Original");
-            ui.add_enabled_ui(has_recon, |ui| {
-                ui.selectable_value(&mut self.config.view_mode, ViewMode::Reconstructed, "Reconstruído");
-                ui.selectable_value(&mut self.config.view_mode, ViewMode::Overlay, "Sobreposição");
-            });
+            ui.add_space(12.0);
+            if has_recon {
+                segmented_bar(
+                    ui,
+                    &mut self.config.view_mode,
+                    &[
+                        (ViewMode::Original, "Original", "Imagem original ajustada ao canvas"),
+                        (ViewMode::Reconstructed, "Reconstruído", "Preview vetorial das formas geradas"),
+                        (ViewMode::Overlay, "Sobreposição", "Cortina arrastável comparando original e reconstruído"),
+                    ],
+                    286.0,
+                    28.0,
+                );
+            } else {
+                segmented_bar(
+                    ui,
+                    &mut self.config.view_mode,
+                    &[(ViewMode::Original, "Original", "Imagem original ajustada ao canvas")],
+                    98.0,
+                    28.0,
+                );
+            }
             if running && has_live {
-                ui.label(RichText::new("ao vivo").color(ACCENT).size(11.5));
+                ui.add_space(6.0);
+                badge_chip(ui, "ao vivo", ACCENT);
             }
 
-            // right_to_left adds widgets from the right edge inwards, so we add
-            // them in reverse order to get "Fundo: Xadrez Branco Preto Cinza Cor | 100% Ajustar".
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                if ui.button("Ajustar").on_hover_text("Voltar ao zoom 100% e centralizar").clicked() {
+                ui.add_space(12.0);
+                if ui
+                    .button(RichText::new("Ajustar").size(12.0))
+                    .on_hover_text("Voltar ao zoom 100% e centralizar")
+                    .clicked()
+                {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
-                ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).weak().size(12.0));
+                ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(TEXT_WEAK).size(12.0));
                 ui.separator();
                 if self.config.display_bg == CanvasDisplayBg::Custom {
                     egui::color_picker::color_edit_button_srgb(ui, &mut self.config.display_bg_custom);
                 }
-                ui.selectable_value(&mut self.config.display_bg, CanvasDisplayBg::Custom, "Cor");
-                ui.selectable_value(&mut self.config.display_bg, CanvasDisplayBg::Gray, "Cinza");
-                ui.selectable_value(&mut self.config.display_bg, CanvasDisplayBg::Black, "Preto");
-                ui.selectable_value(&mut self.config.display_bg, CanvasDisplayBg::White, "Branco");
-                ui.selectable_value(&mut self.config.display_bg, CanvasDisplayBg::Checker, "Xadrez");
-                ui.label(RichText::new("Fundo do preview:").weak().size(12.0));
+                segmented_bar(
+                    ui,
+                    &mut self.config.display_bg,
+                    &[
+                        (CanvasDisplayBg::Checker, "Xadrez", "Fundo quadriculado (transparência)"),
+                        (CanvasDisplayBg::White, "Branco", "Fundo branco"),
+                        (CanvasDisplayBg::Black, "Preto", "Fundo preto"),
+                        (CanvasDisplayBg::Gray, "Cinza", "Fundo cinza neutro"),
+                        (CanvasDisplayBg::Custom, "Cor", "Cor personalizada"),
+                    ],
+                    280.0,
+                    26.0,
+                );
+                ui.label(RichText::new("Fundo").color(TEXT_WEAK).size(12.0));
             });
         });
         ui.add_space(4.0);
@@ -1709,8 +1883,146 @@ fn install_theme(ctx: &egui::Context) {
 }
 
 fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).strong().size(12.0).color(ACCENT));
-    ui.add_space(3.0);
+    ui.label(RichText::new(text).strong().size(11.5).color(ACCENT));
+}
+
+fn preset_label_with_res(preset: QualityPreset) -> &'static str {
+    match preset {
+        QualityPreset::Draft => "Rascunho (192 px)",
+        QualityPreset::Balanced => "Equilibrado (384 px)",
+        QualityPreset::High => "Alta qualidade (512 px)",
+        QualityPreset::Ultra => "Ultra (1024 px)",
+    }
+}
+
+fn ui_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER_CARD))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn fixed_left_label(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(text).size(13.0).color(TEXT_PRIMARY));
+        },
+    );
+}
+
+fn full_width_cta(
+    ui: &mut egui::Ui,
+    text: RichText,
+    fill: Color32,
+    height: f32,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let w = ui.available_width();
+    let resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(w, height),
+            Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                let btn = egui::Button::new(text)
+                    .fill(fill)
+                    .corner_radius(CornerRadius::same(8));
+                ui.add_enabled(enabled, btn)
+            },
+        )
+        .inner;
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp
+    }
+}
+
+fn segmented_bar<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str, &str)],
+    width: f32,
+    height: f32,
+) {
+    if options.is_empty() {
+        return;
+    }
+    egui::Frame::new()
+        .fill(BG_TRACK)
+        .stroke(Stroke::new(1.0, BORDER_CARD))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            let inner_w = (width - 6.0).max(40.0);
+            let seg_w = (inner_w - 2.0 * (options.len().saturating_sub(1)) as f32) / options.len() as f32;
+            let seg_h = (height - 4.0).max(20.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, seg_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    for &(opt, label, tooltip) in options {
+                        let selected = *value == opt;
+                        let text = if selected {
+                            RichText::new(label).strong().size(12.5).color(ACCENT_TEXT)
+                        } else {
+                            RichText::new(label).size(12.5).color(Color32::from_rgb(206, 206, 222))
+                        };
+                        let btn = egui::Button::new(text)
+                            .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6));
+                        let resp = ui.add_sized([seg_w, seg_h], btn);
+                        let resp = if !tooltip.is_empty() {
+                            resp.on_hover_text(tooltip)
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
+                            *value = opt;
+                        }
+                    }
+                },
+            );
+        });
+}
+
+fn metric_chip(ui: &mut egui::Ui, label: &str, value: &str, width: f32, tooltip: &str) {
+    let resp = egui::Frame::new()
+        .fill(BG_TRACK)
+        .stroke(Stroke::new(1.0, BORDER_CARD))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(6, 6))
+        .show(ui, |ui| {
+            ui.set_width((width - 14.0).max(48.0));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(value).strong().size(15.0).color(Color32::WHITE));
+                ui.label(RichText::new(label).size(10.0).color(TEXT_WEAK));
+            });
+        })
+        .response;
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip);
+    }
+}
+
+fn badge_chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28))
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).strong().size(10.5).color(color));
+        });
 }
 
 fn settings_dir() -> Option<PathBuf> {

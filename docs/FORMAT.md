@@ -7,10 +7,11 @@
 | Canvas do grupo | `[-128, 128] × [-128, 128]` unidades de mundo |
 | Origem | centro do canvas |
 | Eixo Y | para cima |
-| Rotação | graus, anti-horária |
-| Ordem da transformação | `T · R · Shear · S` (igual ao FLS) |
-| Tamanho nativo das formas | 128 × 128 (coordenadas locais em `[-64, 64]`) |
+| Rotação | graus, anti-horária (CCW) |
+| Ordem da transformação | `T · R · Shear(skew) · S` (igual ao FLS), com `Shear = [[1, skew], [0, 1]]` |
+| Tamanho nativo das formas | `128 × 128` (coordenadas locais em `[-64, 64]`) |
 | Escala | `scale = tamanho_desejado_em_mundo / 128` |
+| Cisalhamento (`skew`) | suportado ponta a ponta (`|skew| <= 1.0` na vetorização; `0.0` no modo iterativo) |
 | Ordem das camadas | de baixo (primeira) para cima (última) |
 
 ### Primitivas (ids nativos do Forza)
@@ -20,7 +21,7 @@
 | 101 | Square | `-64 ≤ x ≤ 64`, `-64 ≤ y ≤ 64` |
 | 102 | Circle | `x² + y² ≤ 64²` |
 | 103 | Triangle | `y ≥ -55.430412`, `y ≤ 55.43039`, `|x| ≤ (55.43039 − y) × 0.5773503` |
-| 104 | Right triangle | `x ≥ -64`, `y ≤ 64`, `x + y ≤ 0` |
+| 104 | Right triangle | `x ≥ -64`, `y ≥ -64`, `x + y ≤ 0` |
 
 Valores extraídos de `assets/vector/shape_geometry.json.gz` do ForzaLiveryStudio 2.0.1 (`A_01`..`A_04`).
 
@@ -65,11 +66,12 @@ Arquivo **gzip** contendo JSON (schema `projectToJson` do FLS 2.0.1):
 
 - `color` é **BGRA**: `[azul, verde, vermelho, 255]` (é assim que o FLS lê `shape.color` em `shapePreviewColor`).
 - `root.children` é pintado na ordem do array (primeiro = fundo).
-- Campos opcionais no carregamento (`debug`, metadados de header etc.) foram omitidos; o FLS preenche os padrões. O arquivo gerado foi aberto no ForzaLiveryStudio 2.0.1 (release oficial) e carregado como “Shapes loaded: N”.
+- `transform.skew` é gravado diretamente tanto no `.3so` quanto nos registros binários `C_group`, permitindo representar triângulos arbitrários (`Right triangle` #104) e paralelogramos (`Square` #101) com exatidão.
+- Campos opcionais no carregamento (`debug`, metadados de header etc.) foram omitidos; o FLS preenche os padrões. O arquivo gerado foi validado abrindo no ForzaLiveryStudio 2.0.1 oficial.
 
 ## `shapes.json`
 
-Documento auxiliar para ferramentas/inspeção:
+Documento auxiliar para ferramentas e inspeção:
 
 ```json
 {
@@ -78,11 +80,11 @@ Documento auxiliar para ferramentas/inspeção:
   "layer_count": 2,
   "source": "arte.png",
   "preset": "balanced",
-  "seed": 42,
-  "shape_count_requested": 1500,
-  "elapsed_ms": 2200,
-  "rmse": 3.27,
-  "backend": "GPU (wgpu): NVIDIA GeForce RTX 3060 Ti",
+  "mode": "vectorize",
+  "shape_count_requested": 300,
+  "elapsed_ms": 22,
+  "rmse": 5.41,
+  "backend": "CPU (vetorização)",
   "canvas": {
     "world": 256.0,
     "half_extent": 128.0,
@@ -108,33 +110,38 @@ Documento auxiliar para ferramentas/inspeção:
 }
 ```
 
+Valores de `mode`: `"iterative"`, `"vectorize"` ou `"hybrid"`.
+Valores de `backend`: `"CPU (rayon)"`, `"CPU (vetorização)"` ou `"CPU (híbrido: vetorização + rayon)"`.
+
 ## Preview e `target`
 
-- `preview.png`: RGBA 1024×1024, fundo transparente, anti-aliasing por supersampling (2×).
+- `preview.png`: RGBA (padrão `1024 × 1024`), fundo transparente, anti-aliasing por supersampling (2× em ≥ 900 px, 3× em 300–899 px, 4× abaixo de 300 px) via rasterizador tiled paralelo com `ShapeScanline`.
 - `target.png`: imagem original ajustada ao canvas quadrado (mantendo proporção), com alpha preservado no modo transparente ou composta na cor sólida escolhida.
 - `.3so.json`: cópia descompactada do JSON do `.3so` (debug).
 
-## Modelo de erro do otimizador (ponderado)
+## Modelo de erro do otimizador e modos de geração
 
-- Canvas de trabalho `W × W` (192 / 384 / 512 conforme o preset), `px_size = 256 / W`.
+- Canvas de trabalho `W × W` (`192` / `384` / `512` / `1024` conforme o preset), `px_size = 256 / W`.
 - Cada pixel tem cor-alvo `T`, peso `w` e erro ponderado atual `err[i]`:
-  - pixel pintável: `w[i] = 1 + edge_emphasis × edge[i]`, onde `edge[i]` é a magnitude de Sobel da luminância normalizada (0–1, saturada em ~90 unidades de luma, dilatada 1 px);
+  - pixel pintável: `w[i] = 1 + edge_emphasis × edge[i]`, onde `edge[i]` é a magnitude de Sobel da luminância normalizada (`0..1`, saturada em ~90 unidades de luma, dilatada 1 px);
   - pixel transparente (fundo transparente): `w[i] = spill_cost × (1 − alpha)³`, com `spill_cost = 3 × 255² × 3`.
 - Para uma forma candidata com máscara `M` sobre os pixels pintáveis `P` e os transparentes ainda não pintados `S`:
   - cor ótima `c = Σ w·T / Σ w` (em `P`);
   - `after = Σ w·||T||² − ||Σ w·T||² / Σ w`;
   - ganho = `Σ err[i]` (em `P`) − `after` − `Σ w[i]` (em `S`).
 - `err[i]` (pintável) = `w[i]·||T[i] − canvas[i]||²`; ao pintar um pixel transparente, `err[i] = w[i]`.
-- RMSE exibido = `sqrt(Σ ||T − canvas||² / (3 × nº de pixels pintáveis))` (não ponderado, só nos pintáveis).
-- O lote aleatório de cada camada é pontuado pela GPU (mesmas fórmulas em `f32`, buffers `targets`, `states`, `errors`, `weights`); refinamento local e resgate usam a versão CPU em `f64`.
-- Se nenhum candidato do lote principal melhora, o **resgate** tenta lotes de candidatos cada vez menores (`r_cap` 22 → 1,8 unidades de mundo) nos pixels de maior erro e, por fim, micro-formas determinísticas; só para quando nada melhora de fato.
+- RMSE exibido = `sqrt(Σ ||T − canvas||² / (3 × nº de pixels pintáveis))` (não ponderado, apenas nos pintáveis).
+- Todo o pipeline roda em **CPU determinística** (`f64` com AVX2 + FMA e redução em ordem fixa):
+  - **`iterative`**: pirâmide de erro 2D + PCA local + pool estruturado com cache por AABB + Hooke-Jeeves Pattern Search + fase de resgate determinística;
+  - **`vectorize`**: segmentação OKLab consciente de AA + árvore de contenção + ajuste exato de primitivas com guarda de IoU e `hard_spill == 0` + fallback `earcutr` com `skew`;
+  - **`hybrid`**: inicia o `CanvasState` com as camadas vetorizadas e executa o loop determinístico iterativo sobre o erro residual.
 
 ## Arquivos nativos (`C_group`, `header`, miniatura)
 
 Usados na exportação direta; detalhes em [`DIRECT_EXPORT.md`](DIRECT_EXPORT.md).
 
-- `C_group`: `[u32 comp_len][u32 uncomp_len][zlib]`; payload geração 3 (`gyvl` v1, marcador 0x03 + 0,0,1,0; cabeçalho raiz `0x20 count blocks 00 00 bitmap`; primeira forma “bare” `02 + payload` (31 bytes), demais `00 02 + payload` (32 bytes); fechamento `00 01`). Formas relativas ao centro do bounding box da arte.
-- `header`: FH4 v4 / FH5 v6 / FH6 v7; strings UTF-16LE; `fieldBlock[12] = 2` (grupo) e, nos headers nativos (Steam) e WGS, SYSTEMTIME de criação em `fieldBlock[0..12]`; creatorTag/creatorName do perfil local (Steam) ou do perfil WGS; marcador `01 02`; padding 3 (v4/v6) ou 7 (v7); `typeValue` = nº de formas; GUID 16 bytes; trailing `00 00 + count + 16 zeros` (FH4/FH5 nativo), vazio (FH5 WGS e FH6 v7).
+- `C_group`: `[u32 comp_len][u32 uncomp_len][zlib]`; payload geração 3 (`gyvl` v1, marcador `0x03` + `0, 0, 1, 0`; cabeçalho raiz `0x20 count blocks 00 00 bitmap`; primeira forma "bare" `02 + payload` (31 bytes), demais `00 02 + payload` (32 bytes); fechamento `00 01`). Cada registro armazena `shape_id`, `rotation`, `x`, `y`, `scale_x`, `scale_y`, `skew` e cor `BGRA`, relativos ao centro do bounding box da arte.
+- `header`: FH4 v4 / FH5 v6 / FH6 v7; strings UTF-16LE; `fieldBlock[12] = 2` (grupo) e, nos headers nativos (Steam) e WGS, `SYSTEMTIME` de criação em `fieldBlock[0..12]`; `creatorTag`/`creatorName` do perfil local (Steam) ou WGS; marcador `01 02`; padding 3 (v4/v6) ou 7 (v7); `typeValue` = nº de formas; GUID 16 bytes; trailing `00 00 + count + 16 zeros` (FH4/FH5 nativo), vazio (FH5 WGS e FH6 v7).
 - Miniaturas: `thumb.png` 256×256 (FH4/FH5) ou `thumb.webp` 256×256 (FH6).
 
 ## Exportação direta (resumo)
